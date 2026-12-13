@@ -23,14 +23,14 @@ The package ships both native GPU backends, a declarative scene pack compiler (`
 ### macOS & Linux
 
 ```sh
-git clone https://github.com/colony-technology/denserender && cd denserender
+git clone https://github.com/colonytech/denserender && cd denserender
 ./install.sh
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-git clone https://github.com/colony-technology/denserender; cd denserender
+git clone https://github.com/colonytech/denserender; cd denserender
 .\install.ps1
 ```
 
@@ -90,15 +90,15 @@ scene_dir/
 
 ## Connected Softspace Stack
 
-- **softspace** (Softspace & Softerspace, IETF `draft-lmtlssss-softspace-02` Submission `173840`, archival `-00` Zenodo DOI `10.5281/zenodo.24782017`): `https://github.com/colony-technology/softspace`
-- **denserender** (native softspace 4K GPU render engine — Apple Metal + Rust `wgpu` Vulkan/Metal/DX12): `https://github.com/colony-technology/denserender`
-- **particleaccelerator** (reversible GPU Pass H cavity engines and `SSTen-MCT21` accelerators): `https://github.com/colony-technology/particleaccelerator`
-- **jolt** (native softspace open-weight runtime, Pass H resident memory, and water-particle GUI): `https://github.com/colony-technology/jolt`
-- **frac** (bare-metal native Linux on softspace built on Omarchy): `https://github.com/colony-technology/frac`
-- **minefield** (shared-state softspace soft-fork consensus ring and autonomous edge verifier): `https://github.com/colony-technology/minefield`
-- **speedrunpapi** (universal engine for exact native softspace programs): `https://github.com/colony-technology/speedrunpapi`
-- **httpc** (uniform `4,096`-byte conjugate state transfer): `https://github.com/colony-technology/httpc`
-- **pricklypair** (keyless physical checkpoint boundary authority over BIP 360 `P2MR`): `https://github.com/colony-technology/pricklypair`
+- **softspace** (Softspace & Softerspace, IETF `draft-lmtlssss-softspace-02` Submission `173840`, archival `-00` Zenodo DOI `10.5281/zenodo.24782017`): `https://github.com/colonytech/softspace`
+- **denserender** (native softspace 4K GPU render engine — Apple Metal + Rust `wgpu` Vulkan/Metal/DX12): `https://github.com/colonytech/denserender`
+- **particleaccelerator** (reversible GPU Pass H cavity engines and `SSTen-MCT21` accelerators): `https://github.com/colonytech/particleaccelerator`
+- **jolt** (native softspace open-weight runtime, Pass H resident memory, and water-particle GUI): `https://github.com/colonytech/jolt`
+- **frac** (bare-metal native Linux on softspace built on Omarchy): `https://github.com/colonytech/frac`
+- **minefield** (shared-state softspace soft-fork consensus ring and autonomous edge verifier): `https://github.com/colonytech/minefield`
+- **speedrunpapi** (universal engine for exact native softspace programs): `https://github.com/colonytech/speedrunpapi`
+- **httpc** (uniform `4,096`-byte conjugate state transfer): `https://github.com/colonytech/httpc`
+- **pricklypair** (keyless physical checkpoint boundary authority over BIP 360 `P2MR`): `https://github.com/colonytech/pricklypair`
 - **aquarius** (Paper `2.2.0`, `290` Lean `4.35.0` proofs across `22` modules, Theorems `A0-A26`): `https://github.com/aquariuslab/aquarius`
 
 ## License
