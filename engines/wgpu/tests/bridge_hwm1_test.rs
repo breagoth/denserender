@@ -573,3 +573,74 @@ fn test_cli_bridge_listen_flag_and_non_loopback_refusal() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn test_negative_control_http_header_smuggling_bounds_and_frame_tick_range() {
+    let sw_server =
+        BridgeServer::bind_with_engine("127.0.0.1:0", BridgeOpticalEngine::software_fallback())
+            .expect("bind software fallback bridge");
+    let addr = sw_server.local_addr();
+    let handle = sw_server.spawn();
+
+    // 1. Missing Host header refused fail-closed (403)
+    let (st_no_host, _, body_no_host) = send_raw_http(addr, "GET /v1/capabilities HTTP/1.1\r\n\r\n");
+    assert_eq!(st_no_host, 403, "missing Host must be refused: {}", body_no_host);
+
+    // 2. Duplicate Host header (evil + loopback) refused fail-closed (403)
+    let req_dup_host = format!(
+        "GET /v1/capabilities HTTP/1.1\r\nHost: evil.example\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port()
+    );
+    let (st_dup_host, _, body_dup_host) = send_raw_http(addr, &req_dup_host);
+    assert_eq!(st_dup_host, 403, "duplicate Host must be refused: {}", body_dup_host);
+
+    // 3. Duplicate Origin header (evil + loopback) refused fail-closed (403)
+    let req_dup_origin = format!(
+        "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nOrigin: http://127.0.0.1:4173\r\n\r\n",
+        addr.port()
+    );
+    let (st_dup_orig, _, body_dup_orig) = send_raw_http(addr, &req_dup_origin);
+    assert_eq!(st_dup_orig, 403, "duplicate Origin must be refused: {}", body_dup_orig);
+
+    // 4. Duplicate Content-Length and Transfer-Encoding refused fail-closed (400)
+    let req_dup_cl = format!(
+        "POST /v1/render HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}",
+        addr.port()
+    );
+    let (st_dup_cl, _, _) = send_raw_http(addr, &req_dup_cl);
+    assert_eq!(st_dup_cl, 400);
+
+    let req_te = format!(
+        "POST /v1/render HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        addr.port()
+    );
+    let (st_te, _, _) = send_raw_http(addr, &req_te);
+    assert_eq!(st_te, 400);
+
+    // 5. Unbroken oversized header line refused without unbounded allocation (400)
+    let huge_hdr = "A".repeat(20_000);
+    let req_huge = format!("GET /{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", huge_hdr, addr.port());
+    let (st_huge, _, _) = send_raw_http(addr, &req_huge);
+    assert_eq!(st_huge, 400);
+
+    // 6. frameTick > 48-bit HWM1-ORACLE capacity ((1 << 48) + 7) refused fail-closed (400)
+    let bad_tick_body = serde_json::json!({
+        "width": 64,
+        "height": 64,
+        "mode": 0,
+        "frameTick": (1i64 << 48) + 7,
+        "sceneGen": 1,
+        "uniforms": [0.0, 0.0, 0.0, 1.0]
+    })
+    .to_string();
+    let req_bad_tick = format!(
+        "POST /v1/render HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        addr.port(),
+        bad_tick_body.len(),
+        bad_tick_body
+    );
+    let (st_tick, _, body_tick) = send_raw_http(addr, &req_bad_tick);
+    assert_eq!(st_tick, 400, "48-bit overflow frameTick must be refused: {}", body_tick);
+
+    handle.stop();
+}

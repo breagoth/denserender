@@ -220,7 +220,7 @@ impl RenderRequest {
         if self.mode < 0 || self.mode > 2 {
             return Err("invalid_mode");
         }
-        if self.frame_tick < 0 {
+        if self.frame_tick < 0 || self.frame_tick > 0x0000_ffff_ffff_ffff {
             return Err("invalid_frame_tick");
         }
         if self.scene_gen < 0 || self.scene_gen > u32::MAX as i64 {
@@ -489,7 +489,7 @@ impl PersistentWgpuPipeline {
         })
     }
 
-    fn render_shards(&self, req: &ValidatedRenderRequest) -> [u32; OPTICS_SHARD_COUNT] {
+    fn render_shards(&self, req: &ValidatedRenderRequest) -> Result<[u32; OPTICS_SHARD_COUNT], &'static str> {
         let mut u_blocks = [[0.0f32; 4]; 16];
         for i in 0..16 {
             u_blocks[i] = [
@@ -546,14 +546,23 @@ impl PersistentWgpuPipeline {
             let _ = tx.send(res);
         });
         self.device.poll(wgpu::Maintain::Wait);
-        rx.recv().unwrap().expect("staging_digest_buf map_async failed");
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err("wgpu_map_async_failed"),
+            Err(_) => return Err("wgpu_map_channel_closed"),
+        }
         let mapped = slice.get_mapped_range();
         let words: &[u32] = bytemuck::cast_slice(&mapped);
+        if words.len() < OPTICS_SHARD_COUNT {
+            drop(mapped);
+            self.staging_digest_buf.unmap();
+            return Err("wgpu_digest_short_read");
+        }
         let mut shards = [0u32; OPTICS_SHARD_COUNT];
         shards.copy_from_slice(&words[..OPTICS_SHARD_COUNT]);
         drop(mapped);
         self.staging_digest_buf.unmap();
-        shards
+        Ok(shards)
     }
 }
 
@@ -717,7 +726,7 @@ impl BridgeOpticalEngine {
     pub fn render_and_seal(&mut self, req: &ValidatedRenderRequest) -> Result<RenderResponse, &'static str> {
         let t0 = Instant::now();
         let shard_digests = match &self.backend {
-            OpticalBackend::Wgpu(pipe) => pipe.render_shards(req),
+            OpticalBackend::Wgpu(pipe) => pipe.render_shards(req)?,
             OpticalBackend::SoftwareFallback => render_software_optical_shards(req),
         };
 
@@ -978,18 +987,71 @@ fn write_json_error(
     write_http_response(stream, status_code, status_text, &payload, cors_origin, false);
 }
 
+enum BoundedLineResult {
+    Eof,
+    Line(String),
+    TooLarge,
+    IoErr,
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> BoundedLineResult {
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) if b.is_empty() => {
+                if raw.is_empty() {
+                    return BoundedLineResult::Eof;
+                }
+                return match String::from_utf8(raw) {
+                    Ok(s) => BoundedLineResult::Line(s),
+                    Err(_) => BoundedLineResult::IoErr,
+                };
+            }
+            Ok(b) => b,
+            Err(_) => return BoundedLineResult::IoErr,
+        };
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return BoundedLineResult::TooLarge;
+            }
+            raw.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return match String::from_utf8(raw) {
+                Ok(s) => BoundedLineResult::Line(s),
+                Err(_) => BoundedLineResult::IoErr,
+            };
+        } else {
+            let take = avail.len();
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return BoundedLineResult::TooLarge;
+            }
+            raw.extend_from_slice(avail);
+            reader.consume(take);
+        }
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, state: &BridgeState) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    // Fail-closed peer address check: only loopback peers may connect.
-    if let Ok(peer) = stream.peer_addr() {
-        let peer_loopback = match peer.ip() {
-            IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
-            IpAddr::V6(v6) => v6 == Ipv6Addr::LOCALHOST,
-        };
-        if !peer_loopback {
-            write_json_error(&mut stream, 403, "Forbidden", "non_loopback_peer_refused", None);
+    // Fail-closed peer address check: only loopback peers may connect; unknown/err peer is refused.
+    match stream.peer_addr() {
+        Ok(peer) => {
+            let peer_loopback = match peer.ip() {
+                IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
+                IpAddr::V6(v6) => v6 == Ipv6Addr::LOCALHOST,
+            };
+            if !peer_loopback {
+                write_json_error(&mut stream, 403, "Forbidden", "non_loopback_peer_refused", None);
+                return;
+            }
+        }
+        Err(_) => {
+            write_json_error(&mut stream, 403, "Forbidden", "unknown_peer_refused", None);
             return;
         }
     }
@@ -999,11 +1061,14 @@ fn handle_connection(mut stream: TcpStream, state: &BridgeState) {
         Err(_) => return,
     });
 
-    let mut req_line = String::new();
-    match reader.read_line(&mut req_line) {
-        Ok(0) | Err(_) => return,
-        Ok(_) => {}
-    }
+    let req_line = match read_line_bounded(&mut reader, MAX_HTTP_HEADER_BYTES) {
+        BoundedLineResult::Line(s) => s,
+        BoundedLineResult::TooLarge => {
+            write_json_error(&mut stream, 400, "Bad Request", "headers_too_large", None);
+            return;
+        }
+        BoundedLineResult::Eof | BoundedLineResult::IoErr => return,
+    };
     let parts: Vec<&str> = req_line.trim_end_matches(['\r', '\n']).split_whitespace().collect();
     if parts.len() < 2 {
         write_json_error(&mut stream, 400, "Bad Request", "malformed_request_line", None);
@@ -1015,56 +1080,83 @@ fn handle_connection(mut stream: TcpStream, state: &BridgeState) {
 
     let mut host_hdr: Option<String> = None;
     let mut origin_hdr: Option<String> = None;
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut total_hdr_bytes: usize = req_line.len();
 
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => {
-                total_hdr_bytes += n;
-                if total_hdr_bytes > MAX_HTTP_HEADER_BYTES {
-                    write_json_error(&mut stream, 400, "Bad Request", "headers_too_large", None);
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(total_hdr_bytes);
+        let line = match read_line_bounded(&mut reader, remaining.saturating_add(1)) {
+            BoundedLineResult::Eof => break,
+            BoundedLineResult::TooLarge => {
+                write_json_error(&mut stream, 400, "Bad Request", "headers_too_large", None);
+                return;
+            }
+            BoundedLineResult::IoErr => return,
+            BoundedLineResult::Line(s) => s,
+        };
+        total_hdr_bytes = total_hdr_bytes.saturating_add(line.len());
+        if total_hdr_bytes > MAX_HTTP_HEADER_BYTES {
+            write_json_error(&mut stream, 400, "Bad Request", "headers_too_large", None);
+            return;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "host" => {
+                    if host_hdr.is_some() {
+                        write_json_error(&mut stream, 403, "Forbidden", "duplicate_host_refused", None);
+                        return;
+                    }
+                    host_hdr = Some(val.to_string());
+                }
+                "origin" => {
+                    if origin_hdr.is_some() {
+                        write_json_error(&mut stream, 403, "Forbidden", "duplicate_origin_refused", None);
+                        return;
+                    }
+                    origin_hdr = Some(val.to_string());
+                }
+                "transfer-encoding" => {
+                    write_json_error(&mut stream, 400, "Bad Request", "transfer_encoding_refused", None);
                     return;
                 }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim();
-                    match key.as_str() {
-                        "host" => host_hdr = Some(val.to_string()),
-                        "origin" => origin_hdr = Some(val.to_string()),
-                        "content-length" => match val.parse::<usize>() {
-                            Ok(len) => content_length = len,
-                            Err(_) => {
-                                write_json_error(
-                                    &mut stream,
-                                    400,
-                                    "Bad Request",
-                                    "invalid_content_length",
-                                    None,
-                                );
-                                return;
-                            }
-                        },
-                        _ => {}
+                "content-length" => {
+                    if content_length.is_some() {
+                        write_json_error(&mut stream, 400, "Bad Request", "duplicate_content_length", None);
+                        return;
+                    }
+                    match val.parse::<usize>() {
+                        Ok(len) => content_length = Some(len),
+                        Err(_) => {
+                            write_json_error(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                "invalid_content_length",
+                                None,
+                            );
+                            return;
+                        }
                     }
                 }
+                _ => {}
             }
-            Err(_) => return,
         }
     }
 
-    // Strict fail-closed loopback Host check
-    if let Some(ref host) = host_hdr {
-        if !is_loopback_host_header(host) {
-            write_json_error(&mut stream, 403, "Forbidden", "non_loopback_host_refused", None);
-            return;
-        }
+    // Strict fail-closed loopback Host check (missing Host is refused)
+    let Some(ref host) = host_hdr else {
+        write_json_error(&mut stream, 403, "Forbidden", "missing_host_refused", None);
+        return;
+    };
+    if !is_loopback_host_header(host) {
+        write_json_error(&mut stream, 403, "Forbidden", "non_loopback_host_refused", None);
+        return;
     }
 
     // Strict fail-closed loopback Origin check
@@ -1083,6 +1175,8 @@ fn handle_connection(mut stream: TcpStream, state: &BridgeState) {
     } else {
         None
     };
+
+    let content_length = content_length.unwrap_or(0);
 
     if method == "OPTIONS" {
         write_http_response(&mut stream, 204, "No Content", &[], verified_origin, true);
