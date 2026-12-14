@@ -2,8 +2,9 @@
 
 use denserender_wgpu::bridge::{
     is_loopback_host_header, is_loopback_origin_header, parse_loopback_bind_addr,
-    BridgeCapabilities, BridgeError, BridgeOpticalEngine, BridgeServer, RenderResponse,
-    ValidatedRenderRequest, BRIDGE_MAX_HEIGHT, BRIDGE_MAX_WIDTH, DENSERENDER_BRIDGE_SCHEMA,
+    BridgeCapabilities, BridgeError, BridgeOpticalEngine, BridgeServer, RenderRequest,
+    RenderResponse, ValidatedRenderRequest, BRIDGE_MAX_HEIGHT, BRIDGE_MAX_WIDTH,
+    DENSERENDER_BRIDGE_SCHEMA,
 };
 use denserender_wgpu::hwm1_oracle::{
     compute_optics_pulse_hash128, dk_chain_advance, hex_decode, hex_encode,
@@ -312,12 +313,14 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
     assert!(caps.hwm1_oracle);
     assert_eq!(caps.render_endpoint, expected_render_ep);
 
-    // 2. POST /v1/render at 4K (3840x2160) across two chained ticks & verify 160 B HWM1-ORACLE
+    // 2. POST /v1/render at 4K (3840x2160) across chained ticks (Modes 1 & Cycle 91 Mode 3) & verify 160 B HWM1-ORACLE
     let mut prev_pulse = [0u8; 16];
     let mut first_4k_sha = String::new();
-    for tick in 1u64..=2u64 {
+    let mut second_4k_sha = String::new();
+    for tick in 1u64..=3u64 {
+        let mode_val: i64 = if tick == 3 { 3 } else { 1 };
         let mut uniforms = vec![0.0f64; 64];
-        uniforms[0] = 1.0;
+        uniforms[0] = mode_val as f64;
         uniforms[1] = 3840.0;
         uniforms[2] = 2160.0;
         uniforms[3] = tick as f64 * 0.25;
@@ -327,10 +330,10 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
             "schema": DENSERENDER_BRIDGE_SCHEMA,
             "width": 3840,
             "height": 2160,
-            "mode": 1,
+            "mode": mode_val,
             "frameTick": tick,
             "sceneGen": 1,
-            "format": if tick == 1 { "rgba8" } else { "bgra8" },
+            "format": if tick == 2 { "bgra8" } else { "rgba8" },
             "uniforms": uniforms,
         })
         .to_string();
@@ -341,7 +344,7 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
             payload
         );
         let (st, _, resp_body) = send_raw_http(addr, &req_render);
-        assert_eq!(st, 200, "4K render tick {} failed: {}", tick, resp_body);
+        assert_eq!(st, 200, "4K render tick {} (mode {}) failed: {}", tick, mode_val, resp_body);
         let rr: RenderResponse = serde_json::from_str(&resp_body).expect("parse render response");
         assert!(rr.ok);
         assert_eq!(rr.status, "rendered");
@@ -365,9 +368,8 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
         assert_eq!(v.status, VerifyStatus::Verified);
         assert_eq!(v.frame_tick, tick);
 
-        // Verify 1280/1280 single-bit altered rejection on the live rendered 4K frame
-        if tick == 1 {
-            first_4k_sha = rr.frame_sha256.clone();
+        // Verify 1280/1280 single-bit altered rejection on live rendered 4K frames (Mode 1 & Mode 3)
+        if tick == 1 || tick == 3 {
             let mut caught = 0usize;
             for bit in 0..(HWM1_ORACLE160_BYTES * 8) {
                 let mut alt = frame_bytes.clone();
@@ -378,8 +380,19 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
                 }
             }
             assert_eq!(caught, 1280);
+        }
+        if tick == 1 {
+            first_4k_sha = rr.frame_sha256.clone();
+        } else if tick == 2 {
+            assert_ne!(rr.frame_sha256, first_4k_sha);
+            second_4k_sha = rr.frame_sha256.clone();
         } else {
             assert_ne!(rr.frame_sha256, first_4k_sha);
+            assert_ne!(rr.frame_sha256, second_4k_sha);
+            eprintln!(
+                "[denserender-4k-mode3] backend={} adapter={} render_ms={:.3} sha256={}",
+                caps.backend, caps.adapter_name, rr.render_ms, rr.frame_sha256
+            );
         }
 
         let mut frame160 = [0u8; HWM1_ORACLE160_BYTES];
@@ -402,11 +415,13 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
     assert_eq!(st_orig, 403);
     assert!(body_orig.contains("non_loopback_origin_refused"));
 
-    // 4. negative_control: 400 on malformed render requests
+    // 4. negative_control: 400 on malformed render requests (including mode: 4 and mode: -1)
     let bad_bodies = [
         "{not json".to_string(),
         serde_json::json!({"width": 0, "height": 100, "mode": 1, "frameTick": 1, "sceneGen": 1, "uniforms": [0.0]}).to_string(),
         serde_json::json!({"width": 4096, "height": 2160, "mode": 1, "frameTick": 1, "sceneGen": 1, "uniforms": [0.0]}).to_string(),
+        serde_json::json!({"width": 640, "height": 360, "mode": -1, "frameTick": 1, "sceneGen": 1, "uniforms": [0.0]}).to_string(),
+        serde_json::json!({"width": 640, "height": 360, "mode": 4, "frameTick": 1, "sceneGen": 1, "uniforms": [0.0]}).to_string(),
         serde_json::json!({"width": 640, "height": 360, "mode": 9, "frameTick": 1, "sceneGen": 1, "uniforms": [0.0]}).to_string(),
         serde_json::json!({"width": 640, "height": 360, "mode": 1, "frameTick": 1, "sceneGen": 1, "format": "rgb24", "uniforms": [0.0]}).to_string(),
         serde_json::json!({"width": 640, "height": 360, "mode": 1, "frameTick": 1, "sceneGen": 1, "uniforms": []}).to_string(),
@@ -419,8 +434,47 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
             bad.len(),
             bad
         );
-        let (st_bad, _, _) = send_raw_http(addr, &req);
+        let (st_bad, _, body_bad) = send_raw_http(addr, &req);
         assert_eq!(st_bad, 400, "expected 400 for malformed payload: {}", bad);
+        if bad.contains("\"mode\":4") || bad.contains("\"mode\":-1") {
+            assert!(
+                body_bad.contains("invalid_mode"),
+                "expected invalid_mode reason for {}, got {}",
+                bad,
+                body_bad
+            );
+        }
+    }
+
+    // Direct RenderRequest::validate checks for mode 0..=3 accepted and -1 / 4 refused fail-closed
+    for m in 0..=3i64 {
+        let req = RenderRequest {
+            schema: Some(DENSERENDER_BRIDGE_SCHEMA.to_string()),
+            width: 3840,
+            height: 2160,
+            mode: m,
+            frame_tick: 1,
+            scene_gen: 1,
+            format: Some("rgba8".to_string()),
+            uniforms: vec![m as f64, 3840.0, 2160.0, 0.5],
+        };
+        assert!(req.validate(BRIDGE_MAX_WIDTH, BRIDGE_MAX_HEIGHT).is_ok());
+    }
+    for bad_m in [-1i64, 4i64] {
+        let req = RenderRequest {
+            schema: Some(DENSERENDER_BRIDGE_SCHEMA.to_string()),
+            width: 3840,
+            height: 2160,
+            mode: bad_m,
+            frame_tick: 1,
+            scene_gen: 1,
+            format: Some("rgba8".to_string()),
+            uniforms: vec![bad_m as f64, 3840.0, 2160.0, 0.5],
+        };
+        assert_eq!(
+            req.validate(BRIDGE_MAX_WIDTH, BRIDGE_MAX_HEIGHT).unwrap_err(),
+            "invalid_mode"
+        );
     }
 
     handle.stop();
@@ -466,6 +520,9 @@ fn test_software_optical_fallback_and_zero_hot_disk_io() {
     req.frame_tick = 2;
     req.mode = 2;
     let r2 = engine.render_and_seal(&req).expect("4K software render #2");
+    req.frame_tick = 3;
+    req.mode = 3;
+    let r3 = engine.render_and_seal(&req).expect("4K software render #3 (Mode 3)");
     let after_io = read_thread_io();
 
     if let (Some((b_wb, b_sc)), Some((a_wb, a_sc))) = (before_io, after_io) {
@@ -481,13 +538,17 @@ fn test_software_optical_fallback_and_zero_hot_disk_io() {
         );
     }
 
-    assert!(r1.ok && r2.ok);
+    assert!(r1.ok && r2.ok && r3.ok);
     assert_eq!(r1.frame_sha256.len(), 64);
     assert_eq!(r2.frame_sha256.len(), 64);
+    assert_eq!(r3.frame_sha256.len(), 64);
     assert_ne!(r1.frame_sha256, r2.frame_sha256);
+    assert_ne!(r2.frame_sha256, r3.frame_sha256);
+    assert_ne!(r1.frame_sha256, r3.frame_sha256);
 
     let f1 = hex_decode(&r1.hwm1_frame_hex).unwrap();
     let f2 = hex_decode(&r2.hwm1_frame_hex).unwrap();
+    let f3 = hex_decode(&r3.hwm1_frame_hex).unwrap();
     let v1 = verify_optics_hwm1_frame(&f1, &OpticsHwm1VerifyOptions::default());
     assert!(v1.ok);
     let mut f1_arr = [0u8; HWM1_ORACLE160_BYTES];
@@ -501,6 +562,21 @@ fn test_software_optical_fallback_and_zero_hot_disk_io() {
         },
     );
     assert!(v2.ok);
+    let mut f2_arr = [0u8; HWM1_ORACLE160_BYTES];
+    f2_arr.copy_from_slice(&f2);
+    let p2 = compute_optics_pulse_hash128(&f2_arr);
+    let v3 = verify_optics_hwm1_frame(
+        &f3,
+        &OpticsHwm1VerifyOptions {
+            expected_prev_pulse_hash128: Some(&p2),
+            ..Default::default()
+        },
+    );
+    assert!(v3.ok);
+    eprintln!(
+        "[denserender-4k-mode3-sw] render_ms={:.3} sha256={}",
+        r3.render_ms, r3.frame_sha256
+    );
 
     // Also verify software fallback server end-to-end over loopback
     let sw_server =

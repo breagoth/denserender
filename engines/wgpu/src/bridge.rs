@@ -217,7 +217,7 @@ impl RenderRequest {
         if self.height < 1 || self.height > max_h as i64 {
             return Err("invalid_height");
         }
-        if self.mode < 0 || self.mode > 2 {
+        if self.mode < 0 || self.mode > 3 {
             return Err("invalid_mode");
         }
         if self.frame_tick < 0 || self.frame_tick > 0x0000_ffff_ffff_ffff {
@@ -296,6 +296,83 @@ fn sat01(x: f32) -> f32 {
     return clamp(x, 0.0, 1.0);
 }
 
+fn exp_minus(x: f32) -> f32 {
+    let u = max(x, 0.0);
+    return 1.0 / (1.0 + u * (1.0 + u * (0.5 + u * (0.16666667 + u * 0.04166667))));
+}
+
+fn ss_sin_turns(turns: f32) -> f32 {
+    let x = turns - floor(turns + 0.5);
+    let y = 16.0 * x * (0.5 - abs(x));
+    return y * (0.775 + 0.225 * abs(y));
+}
+
+fn ss_sin(rad: f32) -> f32 {
+    return ss_sin_turns(rad * 0.15915494);
+}
+
+fn ss_cos(rad: f32) -> f32 {
+    return ss_sin_turns(rad * 0.15915494 + 0.25);
+}
+
+// Cycle 91 Mode 3: EWA anisotropic Gaussian surfels on a golden-angle Vogel phyllotaxis dome
+// (Fibonacci parastichy lag window {-13,-8,-5,-3,-2,-1,0,1,2,3,5,8,13}).
+fn eval_mode3_phyllotaxis_ewa(cx: f32, cy: f32, phase: f32, yaw: f32, pitch: f32, ap: f32) -> vec3<f32> {
+    let tilt = 1.0 + 0.14 * clamp(pitch, -1.0, 1.0);
+    let ux = cx;
+    let uy = cy * tilt;
+    let r = sqrt(ux * ux + uy * uy);
+    let c_phy: f32 = 0.09752013; // 0.92 / sqrt(89.0)
+    let rc = r / c_phy;
+    let k0 = clamp(i32(floor(rc * rc)), 0, 88);
+    let offsets = array<i32, 13>(-13, -8, -5, -3, -2, -1, 0, 1, 2, 3, 5, 8, 13);
+    var acc = vec3<f32>(0.02, 0.03, 0.05);
+    let base_ang = phase * 0.35 + yaw * 0.25;
+    for (var i: u32 = 0u; i < 13u; i = i + 1u) {
+        let k = k0 + offsets[i];
+        if (k < 0 || k >= 89) {
+            continue;
+        }
+        let kf = f32(k);
+        let rk = c_phy * sqrt(kf + 0.5);
+        let th = kf * 2.3999632 + base_ang;
+        let ct = ss_cos(th);
+        let st = ss_sin(th);
+        let dx = ux - rk * ct;
+        let dy = uy - rk * st;
+        let rn = min(1.0, rk / 0.92);
+        let rn2 = rn * rn;
+        let whorl_gain = 1.0 + 0.4 * rn2;
+        let st_s = 0.044 * whorl_gain;
+        let sb_s = 0.019;
+        let vt = st_s * st_s;
+        let vb = sb_s * sb_s;
+        let c00 = ct * ct * vt + st * st * vb + 0.00035;
+        let c01 = ct * st * (vt - vb);
+        let c11 = st * st * vt + ct * ct * vb + 0.00035;
+        let det = c00 * c11 - c01 * c01;
+        let inv_det = 1.0 / max(det, 1e-9);
+        let a00 = c11 * inv_det;
+        let a01 = -c01 * inv_det;
+        let a11 = c00 * inv_det;
+        let qf = a00 * dx * dx + 2.0 * a01 * dx * dy + a11 * dy * dy;
+        if (qf > 7.2) {
+            continue;
+        }
+        let alpha = (0.88 - 0.14 * rn2) * exp_minus(0.5 * qf);
+        if (alpha < 0.004) {
+            continue;
+        }
+        let s_col = vec3<f32>(
+            0.92 * (1.0 - rn2) + 0.26 * rn2,
+            0.68 * (1.0 - rn2) + 0.84 * rn2,
+            0.18 * (1.0 - rn2) + 0.96 * rn2
+        );
+        acc = s_col * alpha + acc * (1.0 - alpha);
+    }
+    return vec3<f32>(sat01(acc.x * ap), sat01(acc.y * ap), sat01(acc.z * ap));
+}
+
 fn pack_optical_pixel(px: u32, py: u32, w: u32, h: u32, mode: u32, fmt_code: u32, tick_lo: u32, scene_gen: u32) -> u32 {
     let fw = f32(w);
     let fh = f32(h);
@@ -311,19 +388,29 @@ fn pack_optical_pixel(px: u32, py: u32, w: u32, h: u32, mode: u32, fmt_code: u32
     let phase = (u0.w + f32(tick_lo & 1023u) * 0.015625 + f32(scene_gen & 255u) * 0.0625);
     let yaw = u1.x;
     let pitch = u1.y;
-    let ring = sat01(1.0 - abs(r2 - 0.42) * 3.5);
-    let wave = 0.5 + 0.5 * (cx * (0.65 + 0.1 * yaw) - cy * (0.55 + 0.1 * pitch) + 0.25 * fract(phase));
-    var r = sat01((0.18 + 0.62 * ring + 0.18 * wave) * ap);
-    var g = sat01((0.24 + 0.48 * wave + 0.22 * ring) * ap);
-    var b = sat01((0.36 + 0.52 * ap * (1.0 - 0.35 * r2)) * ap);
-    if (mode == 1u) {
-        let t = r;
-        r = sat01(0.5 * t + 0.5 * g);
-        g = sat01(0.4 * b + 0.6 * ring * ap);
-    } else if (mode == 2u) {
-        let t = b;
-        b = sat01(0.35 * r + 0.65 * t);
-        r = sat01(0.75 * ring * ap + 0.25 * wave * ap);
+    var r: f32;
+    var g: f32;
+    var b: f32;
+    if (mode == 3u) {
+        let m3 = eval_mode3_phyllotaxis_ewa(cx, cy, phase, yaw, pitch, ap);
+        r = m3.x;
+        g = m3.y;
+        b = m3.z;
+    } else {
+        let ring = sat01(1.0 - abs(r2 - 0.42) * 3.5);
+        let wave = 0.5 + 0.5 * (cx * (0.65 + 0.1 * yaw) - cy * (0.55 + 0.1 * pitch) + 0.25 * fract(phase));
+        r = sat01((0.18 + 0.62 * ring + 0.18 * wave) * ap);
+        g = sat01((0.24 + 0.48 * wave + 0.22 * ring) * ap);
+        b = sat01((0.36 + 0.52 * ap * (1.0 - 0.35 * r2)) * ap);
+        if (mode == 1u) {
+            let t = r;
+            r = sat01(0.5 * t + 0.5 * g);
+            g = sat01(0.4 * b + 0.6 * ring * ap);
+        } else if (mode == 2u) {
+            let t = b;
+            b = sat01(0.35 * r + 0.65 * t);
+            r = sat01(0.75 * ring * ap + 0.25 * wave * ap);
+        }
     }
     let r8 = u32(clamp(floor(r * 255.0 + 0.5), 0.0, 255.0));
     let g8 = u32(clamp(floor(g * 255.0 + 0.5), 0.0, 255.0));
@@ -582,9 +669,94 @@ fn sat01(x: f32) -> f32 {
     x.clamp(0.0, 1.0)
 }
 
+#[inline]
+fn exp_minus(x: f32) -> f32 {
+    let u = x.max(0.0);
+    1.0 / (1.0 + u * (1.0 + u * (0.5 + u * (0.16666667 + u * 0.04166667))))
+}
+
+#[inline]
+fn ss_sin_turns(turns: f32) -> f32 {
+    let x = turns - (turns + 0.5).floor();
+    let y = 16.0 * x * (0.5 - x.abs());
+    y * (0.775 + 0.225 * y.abs())
+}
+
+#[inline]
+fn ss_sin(rad: f32) -> f32 {
+    ss_sin_turns(rad * 0.15915494)
+}
+
+#[inline]
+fn ss_cos(rad: f32) -> f32 {
+    ss_sin_turns(rad * 0.15915494 + 0.25)
+}
+
+#[derive(Copy, Clone)]
+struct Mode3PhyllotaxisSurfel {
+    sx: f32,
+    sy: f32,
+    a00: f32,
+    a01: f32,
+    a11: f32,
+    alpha_base: f32,
+    sr: f32,
+    sg: f32,
+    sb: f32,
+}
+
+fn precompute_mode3_phyllotaxis_surfels(phase: f32, yaw: f32) -> [Mode3PhyllotaxisSurfel; 89] {
+    const C_PHY: f32 = 0.09752013; // 0.92 / sqrt(89.0)
+    let base_ang = phase * 0.35 + yaw * 0.25;
+    let mut out = [Mode3PhyllotaxisSurfel {
+        sx: 0.0,
+        sy: 0.0,
+        a00: 1.0,
+        a01: 0.0,
+        a11: 1.0,
+        alpha_base: 0.0,
+        sr: 0.0,
+        sg: 0.0,
+        sb: 0.0,
+    }; 89];
+    for (k, slot) in out.iter_mut().enumerate() {
+        let kf = k as f32;
+        let rk = C_PHY * (kf + 0.5).sqrt();
+        let th = kf * 2.3999632 + base_ang;
+        let ct = ss_cos(th);
+        let st = ss_sin(th);
+        let rn = (rk / 0.92).min(1.0);
+        let rn2 = rn * rn;
+        let whorl_gain = 1.0 + 0.4 * rn2;
+        let st_s = 0.044 * whorl_gain;
+        let sb_s = 0.019;
+        let vt = st_s * st_s;
+        let vb = sb_s * sb_s;
+        let c00 = ct * ct * vt + st * st * vb + 0.00035;
+        let c01 = ct * st * (vt - vb);
+        let c11 = st * st * vt + ct * ct * vb + 0.00035;
+        let det = c00 * c11 - c01 * c01;
+        let inv_det = 1.0 / det.max(1e-9);
+        *slot = Mode3PhyllotaxisSurfel {
+            sx: rk * ct,
+            sy: rk * st,
+            a00: c11 * inv_det,
+            a01: -c01 * inv_det,
+            a11: c00 * inv_det,
+            alpha_base: 0.88 - 0.14 * rn2,
+            sr: 0.92 * (1.0 - rn2) + 0.26 * rn2,
+            sg: 0.68 * (1.0 - rn2) + 0.84 * rn2,
+            sb: 0.18 * (1.0 - rn2) + 0.96 * rn2,
+        };
+    }
+    out
+}
+
 /// Deterministic pure-Rust bare-metal software optical kernel fallback (zero heap allocations,
 /// zero per-pixel Pass-H / INV-015 M1, zero hot disk I/O). Matches the WGSL compute kernel.
 pub fn render_software_optical_shards(req: &ValidatedRenderRequest) -> [u32; OPTICS_SHARD_COUNT] {
+    const FIB_OFFSETS: [i32; 13] = [-13, -8, -5, -3, -2, -1, 0, 1, 2, 3, 5, 8, 13];
+    const C_PHY: f32 = 0.09752013;
     let w = req.width;
     let h = req.height;
     let fw = w as f32;
@@ -597,11 +769,19 @@ pub fn render_software_optical_shards(req: &ValidatedRenderRequest) -> [u32; OPT
         + ((tick_lo & 1023) as f32) * 0.015625
         + ((req.scene_gen & 255) as f32) * 0.0625;
     let phase_fract = phase - phase.floor();
-    let yaw_k = 0.65 + 0.1 * req.uniforms[4];
-    let pitch_k = 0.55 + 0.1 * req.uniforms[5];
+    let yaw = req.uniforms[4];
+    let pitch = req.uniforms[5];
+    let yaw_k = 0.65 + 0.1 * yaw;
+    let pitch_k = 0.55 + 0.1 * pitch;
     let phase_bias = 0.25 * phase_fract;
     let mode = req.mode;
     let fmt_code = req.format_code;
+    let tilt = 1.0 + 0.14 * pitch.clamp(-1.0, 1.0);
+    let mode3_surfels = if mode == 3 {
+        Some(precompute_mode3_phyllotaxis_surfels(phase, yaw))
+    } else {
+        None
+    };
 
     let mut shards = [0u32; OPTICS_SHARD_COUNT];
     for py in 0..h {
@@ -609,6 +789,8 @@ pub fn render_software_optical_shards(req: &ValidatedRenderRequest) -> [u32; OPT
         let shard = ((wg_origin_y * 16) / h).min(15) as usize;
         let cy = (py as f32 + 0.5 - half_h) * inv_rad;
         let cy2 = cy * cy;
+        let uy = cy * tilt;
+        let uy2 = uy * uy;
         let cy_term = cy * pitch_k - phase_bias;
         let mut row_acc = 0u32;
         for px in 0..w {
@@ -618,20 +800,51 @@ pub fn render_software_optical_shards(req: &ValidatedRenderRequest) -> [u32; OPT
                 0xff00_0000u32
             } else {
                 let ap = sat01(1.0 - r2);
-                let ring = sat01(1.0 - (r2 - 0.42).abs() * 3.5);
-                let wave = 0.5 + 0.5 * (cx * yaw_k - cy_term);
-                let mut r = sat01((0.18 + 0.62 * ring + 0.18 * wave) * ap);
-                let mut g = sat01((0.24 + 0.48 * wave + 0.22 * ring) * ap);
-                let mut b = sat01((0.36 + 0.52 * ap * (1.0 - 0.35 * r2)) * ap);
-                if mode == 1 {
-                    let t = r;
-                    r = sat01(0.5 * t + 0.5 * g);
-                    g = sat01(0.4 * b + 0.6 * ring * ap);
-                } else if mode == 2 {
-                    let t = b;
-                    b = sat01(0.35 * r + 0.65 * t);
-                    r = sat01(0.75 * ring * ap + 0.25 * wave * ap);
-                }
+                let (r, g, b) = if let Some(ref surfels) = mode3_surfels {
+                    let rc = (cx * cx + uy2).sqrt() / C_PHY;
+                    let k0 = ((rc * rc).floor() as i32).clamp(0, 88);
+                    let mut ar = 0.02f32;
+                    let mut ag = 0.03f32;
+                    let mut ab = 0.05f32;
+                    for &off in &FIB_OFFSETS {
+                        let k = k0 + off;
+                        if !(0..89).contains(&k) {
+                            continue;
+                        }
+                        let s = &surfels[k as usize];
+                        let dx = cx - s.sx;
+                        let dy = uy - s.sy;
+                        let qf = s.a00 * dx * dx + 2.0 * s.a01 * dx * dy + s.a11 * dy * dy;
+                        if qf > 7.2 {
+                            continue;
+                        }
+                        let alpha = s.alpha_base * exp_minus(0.5 * qf);
+                        if alpha < 0.004 {
+                            continue;
+                        }
+                        let oma = 1.0 - alpha;
+                        ar = s.sr * alpha + ar * oma;
+                        ag = s.sg * alpha + ag * oma;
+                        ab = s.sb * alpha + ab * oma;
+                    }
+                    (sat01(ar * ap), sat01(ag * ap), sat01(ab * ap))
+                } else {
+                    let ring = sat01(1.0 - (r2 - 0.42).abs() * 3.5);
+                    let wave = 0.5 + 0.5 * (cx * yaw_k - cy_term);
+                    let mut r = sat01((0.18 + 0.62 * ring + 0.18 * wave) * ap);
+                    let mut g = sat01((0.24 + 0.48 * wave + 0.22 * ring) * ap);
+                    let mut b = sat01((0.36 + 0.52 * ap * (1.0 - 0.35 * r2)) * ap);
+                    if mode == 1 {
+                        let t = r;
+                        r = sat01(0.5 * t + 0.5 * g);
+                        g = sat01(0.4 * b + 0.6 * ring * ap);
+                    } else if mode == 2 {
+                        let t = b;
+                        b = sat01(0.35 * r + 0.65 * t);
+                        r = sat01(0.75 * ring * ap + 0.25 * wave * ap);
+                    }
+                    (r, g, b)
+                };
                 let r8 = (r * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u32;
                 let g8 = (g * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u32;
                 let b8 = (b * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u32;
