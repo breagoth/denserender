@@ -167,7 +167,8 @@ pub struct Camera {
 
 #[derive(Deserialize)]
 struct ConstsJson {
-    a17_norm_N: f64,
+    #[serde(rename = "a17_norm_N")]
+    a17_norm_n: f64,
     a17_j_max_flux: f64,
     a17_g1: f64,
     tint_k: f64,
@@ -225,7 +226,7 @@ pub fn load_consts(state_dir: &str) -> Consts {
         }
     }
     Consts {
-        norm_n: j.a17_norm_N,
+        norm_n: j.a17_norm_n,
         jmax: j.a17_j_max_flux,
         g1: j.a17_g1,
         tint_k: j.tint_k,

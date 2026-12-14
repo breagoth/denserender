@@ -2,6 +2,7 @@ mod gpu;
 mod state;
 
 use bytemuck::{cast_slice, from_bytes};
+use denserender_wgpu::bridge::BridgeServer;
 use gpu::{FrameSlot, GpuCtx};
 use state::*;
 use std::io::Write;
@@ -589,7 +590,45 @@ fn run_points(ctx: &GpuCtx, c: &Consts, rm: &RingModes, cams: &[Camera], a: &Arg
     0
 }
 
+fn parse_bridge_listen_arg() -> Option<String> {
+    let raw: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < raw.len() {
+        if raw[i] == "--bridge-listen" {
+            if i + 1 >= raw.len() {
+                eprintln!("missing value for --bridge-listen");
+                std::process::exit(2);
+            }
+            return Some(raw[i + 1].clone());
+        }
+        if let Some(val) = raw[i].strip_prefix("--bridge-listen=") {
+            if val.is_empty() {
+                eprintln!("missing value for --bridge-listen");
+                std::process::exit(2);
+            }
+            return Some(val.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
 fn main() {
+    if let Some(bind_addr) = parse_bridge_listen_arg() {
+        let server = match BridgeServer::bind(&bind_addr) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            }
+        };
+        if let Err(e) = server.serve_forever() {
+            eprintln!("bridge server error: {}", e);
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
     let launch_t0 = Instant::now();
     let a = parse_args();
     let c = load_consts(&a.state);
