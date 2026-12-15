@@ -1,8 +1,8 @@
 mod gpu;
-mod state;
 
 use bytemuck::{cast_slice, from_bytes};
 use denserender_wgpu::bridge::BridgeServer;
+use denserender_wgpu::state;
 use gpu::{FrameSlot, GpuCtx};
 use state::*;
 use std::io::Write;

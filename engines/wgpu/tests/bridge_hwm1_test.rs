@@ -457,6 +457,7 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
             scene_gen: 1,
             format: Some("rgba8".to_string()),
             uniforms: vec![m as f64, 3840.0, 2160.0, 0.5],
+            laws: None,
         };
         assert!(req.validate(BRIDGE_MAX_WIDTH, BRIDGE_MAX_HEIGHT).is_ok());
     }
@@ -470,6 +471,7 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
             scene_gen: 1,
             format: Some("rgba8".to_string()),
             uniforms: vec![bad_m as f64, 3840.0, 2160.0, 0.5],
+            laws: None,
         };
         assert_eq!(
             req.validate(BRIDGE_MAX_WIDTH, BRIDGE_MAX_HEIGHT).unwrap_err(),

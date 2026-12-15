@@ -17,8 +17,9 @@
 use crate::hwm1_oracle::{
     hex_encode, seal_optics_hwm1_frame, sha256, verify_optics_hwm1_frame,
     OpticsHwm1SealInput, OpticsHwm1VerifyOptions, DEFAULT_OPTICS_COMMIT_KEY,
-    DEFAULT_OPTICS_HOP_KEY, OPTICS_SHARD_COUNT,
+    DEFAULT_OPTICS_HOP_KEY, OPTICS_SHARD_COUNT, SS_SEAL_224_BYTES,
 };
+use crate::state::{PhysicalLawDescriptors, SUPPORTED_PHYSICAL_LAWS};
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -154,6 +155,10 @@ pub struct BridgeCapabilities {
     pub supports4k: bool,
     pub formats: Vec<String>,
     pub hwm1_oracle: bool,
+    #[serde(default)]
+    pub incremental_seal_bytes: usize,
+    #[serde(default)]
+    pub physical_laws: Vec<String>,
     pub render_endpoint: String,
 }
 
@@ -170,6 +175,8 @@ pub struct RenderRequest {
     #[serde(default)]
     pub format: Option<String>,
     pub uniforms: Vec<f64>,
+    #[serde(default)]
+    pub laws: Option<PhysicalLawDescriptors>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +251,9 @@ impl RenderRequest {
                 return Err("non_finite_uniform");
             }
             uniforms[i] = f;
+        }
+        if let Some(ref laws) = self.laws {
+            laws.validate()?;
         }
         Ok(ValidatedRenderRequest {
             width: self.width as u32,
@@ -1086,6 +1096,8 @@ impl BridgeServer {
             supports4k: true,
             formats: vec!["rgba8".to_string(), "bgra8".to_string()],
             hwm1_oracle: true,
+            incremental_seal_bytes: SS_SEAL_224_BYTES,
+            physical_laws: SUPPORTED_PHYSICAL_LAWS.iter().map(|s| s.to_string()).collect(),
             render_endpoint: format!("{}/v1/render", base_url),
         };
         Ok(Self {

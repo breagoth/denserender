@@ -1,5 +1,8 @@
+use crate::hwm1_oracle::{
+    ss_seal_verify_224, SsSeal224VerifyResult, DEFAULT_SCENE_SEAL_KEY, SS_SEAL_DOMAIN_SCENE,
+};
 use bytemuck::{Pod, Zeroable};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::f64::consts::PI;
 use std::fs::File;
@@ -165,6 +168,165 @@ pub struct Camera {
     pub hero_dist: f64,
 }
 
+/// General-purpose optional physical optical & geometry law descriptors for ANY 4K
+/// `denserender` scene pack (aligned 1:1 with the 7 canonical `softspace_laws` kernels).
+pub const SUPPORTED_PHYSICAL_LAWS: [&str; 7] = [
+    "abeles",
+    "bragg",
+    "km",
+    "murray",
+    "wulff",
+    "planck_rte",
+    "sphere144",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AbelesLawDescriptor {
+    pub n_high: f64,
+    pub n_low: f64,
+    pub d_high_nm: f64,
+    pub d_low_nm: f64,
+    pub incidence_rad: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BraggLawDescriptor {
+    pub n_high: f64,
+    pub n_low: f64,
+    pub design_wavelength_nm: f64,
+    pub periods: u32,
+    pub incidence_rad: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KubelkaMunkLawDescriptor {
+    pub k_over_s: f64,
+    pub optical_thickness_sd: f64,
+    pub bg_reflectance: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MurrayLawDescriptor {
+    pub cost_exponent_alpha: f64,
+    pub daughter_flow_split: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WulffLawDescriptor {
+    pub gamma_100: [f64; 3],
+    pub ratio_110: f64,
+    pub ratio_111: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlanckRteLawDescriptor {
+    pub temperature_k: f64,
+    pub kappa_a: f64,
+    pub kappa_s: f64,
+    pub path_length_m: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Sphere144LawDescriptor {
+    pub node_idx: u32,
+    pub stereo_baseline_m: f64,
+    pub mobius_w1: u8,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PhysicalLawDescriptors {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abeles: Option<AbelesLawDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bragg: Option<BraggLawDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub km: Option<KubelkaMunkLawDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub murray: Option<MurrayLawDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wulff: Option<WulffLawDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planck_rte: Option<PlanckRteLawDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sphere144: Option<Sphere144LawDescriptor>,
+}
+
+impl PhysicalLawDescriptors {
+    pub fn active_names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.abeles.is_some() { out.push("abeles"); }
+        if self.bragg.is_some() { out.push("bragg"); }
+        if self.km.is_some() { out.push("km"); }
+        if self.murray.is_some() { out.push("murray"); }
+        if self.wulff.is_some() { out.push("wulff"); }
+        if self.planck_rte.is_some() { out.push("planck_rte"); }
+        if self.sphere144.is_some() { out.push("sphere144"); }
+        out
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(ref l) = self.abeles {
+            if !(l.n_high.is_finite() && l.n_high >= 1.0 && l.n_low.is_finite() && l.n_low >= 1.0
+                && l.d_high_nm.is_finite() && l.d_high_nm > 0.0
+                && l.d_low_nm.is_finite() && l.d_low_nm > 0.0
+                && l.incidence_rad.is_finite() && (0.0..1.57).contains(&l.incidence_rad))
+            {
+                return Err("invalid_abeles_descriptor");
+            }
+        }
+        if let Some(ref l) = self.bragg {
+            if !(l.n_high.is_finite() && l.n_high >= 1.0 && l.n_low.is_finite() && l.n_low >= 1.0
+                && l.design_wavelength_nm.is_finite() && (200.0..2000.0).contains(&l.design_wavelength_nm)
+                && (1..=64).contains(&l.periods)
+                && l.incidence_rad.is_finite() && (0.0..1.57).contains(&l.incidence_rad))
+            {
+                return Err("invalid_bragg_descriptor");
+            }
+        }
+        if let Some(ref l) = self.km {
+            if !(l.k_over_s.is_finite() && l.k_over_s >= 0.0
+                && l.optical_thickness_sd.is_finite() && l.optical_thickness_sd > 0.0
+                && l.bg_reflectance.is_finite() && (0.0..=1.0).contains(&l.bg_reflectance))
+            {
+                return Err("invalid_km_descriptor");
+            }
+        }
+        if let Some(ref l) = self.murray {
+            if !(l.cost_exponent_alpha.is_finite() && (0.2..=6.0).contains(&l.cost_exponent_alpha)
+                && l.daughter_flow_split.is_finite() && (0.05..=0.95).contains(&l.daughter_flow_split))
+            {
+                return Err("invalid_murray_descriptor");
+            }
+        }
+        if let Some(ref l) = self.wulff {
+            if !(l.gamma_100.iter().all(|g| g.is_finite() && *g > 0.0)
+                && l.ratio_110.is_finite() && l.ratio_110 > 0.0
+                && l.ratio_111.is_finite() && l.ratio_111 > 0.0)
+            {
+                return Err("invalid_wulff_descriptor");
+            }
+        }
+        if let Some(ref l) = self.planck_rte {
+            if !(l.temperature_k.is_finite() && (100.0..=25000.0).contains(&l.temperature_k)
+                && l.kappa_a.is_finite() && l.kappa_a >= 0.0
+                && l.kappa_s.is_finite() && l.kappa_s >= 0.0
+                && l.path_length_m.is_finite() && l.path_length_m > 0.0)
+            {
+                return Err("invalid_planck_rte_descriptor");
+            }
+        }
+        if let Some(ref l) = self.sphere144 {
+            if !(l.node_idx < 144
+                && l.stereo_baseline_m.is_finite() && l.stereo_baseline_m > 0.0
+                && l.mobius_w1 <= 1)
+            {
+                return Err("invalid_sphere144_descriptor");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct ConstsJson {
     #[serde(rename = "a17_norm_N")]
@@ -189,6 +351,8 @@ struct ConstsJson {
     oklab_m1_inv: [[f64; 3]; 3],
     oklab_m2_inv: [[f64; 3]; 3],
     lattice_modulus: u32,
+    #[serde(default)]
+    laws: Option<PhysicalLawDescriptors>,
 }
 
 pub struct Consts {
@@ -209,6 +373,33 @@ pub struct Consts {
     pub _n_ch: usize,
     pub _n_det: usize,
     pub n_turns: [i64; 5],
+    pub laws: PhysicalLawDescriptors,
+}
+
+pub fn canonical_scene_pack_payload(state_dir: &str) -> std::io::Result<Vec<u8>> {
+    let consts = std::fs::read(format!("{}/consts.json", state_dir))?;
+    let particles = std::fs::read(format!("{}/particles.bin", state_dir))?;
+    let tables = std::fs::read(format!("{}/tables.bin", state_dir))?;
+    let mut out = Vec::with_capacity(consts.len() + particles.len() + tables.len() + 24);
+    out.extend_from_slice(&(consts.len() as u64).to_le_bytes());
+    out.extend_from_slice(&consts);
+    out.extend_from_slice(&(particles.len() as u64).to_le_bytes());
+    out.extend_from_slice(&particles);
+    out.extend_from_slice(&(tables.len() as u64).to_le_bytes());
+    out.extend_from_slice(&tables);
+    Ok(out)
+}
+
+pub fn verify_scene_pack_seal224(state_dir: &str, expected_epoch: u32) -> std::io::Result<SsSeal224VerifyResult> {
+    let seal = std::fs::read(format!("{}/seal224.bin", state_dir))?;
+    let payload = canonical_scene_pack_payload(state_dir)?;
+    Ok(ss_seal_verify_224(
+        &seal,
+        &payload,
+        SS_SEAL_DOMAIN_SCENE,
+        expected_epoch,
+        &DEFAULT_SCENE_SEAL_KEY,
+    ))
 }
 
 pub fn load_consts(state_dir: &str) -> Consts {
@@ -216,6 +407,8 @@ pub fn load_consts(state_dir: &str) -> Consts {
         .expect("failed to read consts.json");
     let j: ConstsJson = serde_json::from_str(&raw).expect("failed to parse consts.json");
     assert_eq!(j.lattice_modulus, MMOD, "lattice modulus mismatch");
+    let laws = j.laws.unwrap_or_default();
+    laws.validate().expect("invalid physical law descriptor in consts.json");
     let mut ok = [0.0f64; 36];
     let mats = [j.oklab_m1, j.oklab_m2, j.oklab_m1_inv, j.oklab_m2_inv];
     for m in 0..4 {
@@ -243,6 +436,7 @@ pub fn load_consts(state_dir: &str) -> Consts {
         _n_ch: j.n_channels,
         _n_det: j.n_detail,
         n_turns: j.shell_n_turns,
+        laws,
     }
 }
 

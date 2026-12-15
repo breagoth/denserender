@@ -27,6 +27,263 @@ LATTICE_SHIFT = 16
 MMOD = UNITS_PER_PERIOD << LATTICE_SHIFT  # 1,474,560,000
 TABLE_N = 16384
 
+# General-purpose optional 7 physical optical/geometry law defaults matching
+# softspace_laws_wasm.h and engines/wgpu/src/state.rs (never narrowed to one scene).
+PHYSICAL_LAW_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "abeles": {
+        "n_high": 1.54,
+        "n_low": 1.38,
+        "d_high_nm": 92.0,
+        "d_low_nm": 128.0,
+        "incidence_rad": 0.42,
+    },
+    "bragg": {
+        "n_high": 1.80,
+        "n_low": 1.35,
+        "design_wavelength_nm": 550.0,
+        "periods": 12,
+        "incidence_rad": 0.25,
+    },
+    "km": {
+        "k_over_s": 0.35,
+        "optical_thickness_sd": 2.40,
+        "bg_reflectance": 0.12,
+    },
+    "murray": {
+        "cost_exponent_alpha": 2.0,
+        "daughter_flow_split": 0.50,
+    },
+    "wulff": {
+        "gamma_100": [1.0, 1.0, 1.0],
+        "ratio_110": 1.15,
+        "ratio_111": 1.05,
+    },
+    "planck_rte": {
+        "temperature_k": 2800.0,
+        "kappa_a": 1.40,
+        "kappa_s": 0.60,
+        "path_length_m": 0.40,
+    },
+    "sphere144": {
+        "node_idx": 50,
+        "stereo_baseline_m": 1.0,
+        "mobius_w1": 1,
+    },
+}
+
+SS_SEAL_DOMAIN_SCENE = 0x44525343  # 'DRSC'
+DEFAULT_SCENE_SEAL_KEY = b"DENSERENDER224S9"
+_SS_PREFIX = 0x3F000000
+_SS_MANTISSA = 0x007FFFFF
+_MAGIC_HWMO = 0x4F4D5748  # "HWMO" LE
+
+
+def _rol64(x: int, n: int) -> int:
+    x &= 0xFFFFFFFFFFFFFFFF
+    return ((x << n) | (x >> (64 - n))) & 0xFFFFFFFFFFFFFFFF
+
+
+def _ror32(x: int, n: int) -> int:
+    x &= 0xFFFFFFFF
+    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+
+def _sipround(v0: int, v1: int, v2: int, v3: int) -> Tuple[int, int, int, int]:
+    v0 = (v0 + v1) & 0xFFFFFFFFFFFFFFFF
+    v1 = _rol64(v1, 13) ^ v0
+    v0 = _rol64(v0, 32)
+    v2 = (v2 + v3) & 0xFFFFFFFFFFFFFFFF
+    v3 = _rol64(v3, 16) ^ v2
+    v0 = (v0 + v3) & 0xFFFFFFFFFFFFFFFF
+    v3 = _rol64(v3, 21) ^ v0
+    v2 = (v2 + v1) & 0xFFFFFFFFFFFFFFFF
+    v1 = _rol64(v1, 17) ^ v2
+    v2 = _rol64(v2, 32)
+    return v0, v1, v2, v3
+
+
+def siphash24_128(key16: bytes, msg: bytes) -> bytes:
+    """Canonical SipHash-2-4-128 byte-exact with Rust hwm1_oracle::siphash24_128."""
+    k0, k1 = struct.unpack("<2Q", key16)
+    v0 = 0x736F6D6570736575 ^ k0
+    v1 = 0x646F72616E646F6D ^ k1 ^ 0xEE
+    v2 = 0x6C7967656E657261 ^ k0
+    v3 = 0x7465646279746573 ^ k1
+    full = (len(msg) // 8) * 8
+    for off in range(0, full, 8):
+        (m,) = struct.unpack_from("<Q", msg, off)
+        v3 ^= m
+        v0, v1, v2, v3 = _sipround(v0, v1, v2, v3)
+        v0, v1, v2, v3 = _sipround(v0, v1, v2, v3)
+        v0 ^= m
+    b = (len(msg) & 0xFF) << 56
+    for i, byte in enumerate(msg[full:]):
+        b |= byte << (8 * i)
+    v3 ^= b
+    v0, v1, v2, v3 = _sipround(v0, v1, v2, v3)
+    v0, v1, v2, v3 = _sipround(v0, v1, v2, v3)
+    v0 ^= b
+    v2 ^= 0xEE
+    for _ in range(4):
+        v0, v1, v2, v3 = _sipround(v0, v1, v2, v3)
+    h0 = (v0 ^ v1 ^ v2 ^ v3) & 0xFFFFFFFFFFFFFFFF
+    v1 ^= 0xDD
+    for _ in range(4):
+        v0, v1, v2, v3 = _sipround(v0, v1, v2, v3)
+    h1 = (v0 ^ v1 ^ v2 ^ v3) & 0xFFFFFFFFFFFFFFFF
+    return struct.pack("<2Q", h0, h1)
+
+
+def _merkle16_sha256(payload: bytes) -> bytes:
+    n = len(payload)
+    chunk = (n + 15) // 16 if n else 0
+    lv = []
+    for i in range(16):
+        off = i * chunk
+        part = payload[off : min(off + chunk, n)] if off < n else b""
+        lv.append(hashlib.sha256(part).digest())
+    while len(lv) > 1:
+        lv = [hashlib.sha256(lv[2 * i] + lv[2 * i + 1]).digest() for i in range(len(lv) // 2)]
+    return lv[0]
+
+
+def _ss_pass_h_mac32(m0: int, m1: int, m2: int, idx: int, key: int) -> int:
+    a = (m0 ^ ((key + 0x9E3779B9) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    b = (m1 ^ (((idx * 2654435761) + 0x85EBCA6B) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    c = (m2 ^ ((((key ^ idx) * 2246822519) + 0xC2B2AE35) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    a = (a + b) & 0xFFFFFFFF
+    c = _ror32(c ^ a, 13)
+    b = (b + c) & 0xFFFFFFFF
+    a = _ror32(a ^ b, 7)
+    c = (c + a) & 0xFFFFFFFF
+    b = _ror32(b ^ c, 17)
+    a = (a + b) & 0xFFFFFFFF
+    c = _ror32(c ^ a, 11)
+    return ((a ^ b ^ c) * 0x27D4EB2F) & 0xFFFFFFFF
+
+
+def _ss_pack_carrier(bits56: int, trit: int, idx: int, key: int) -> Tuple[int, int, int, int]:
+    lo = ((bits56 & 0xFFFFFFFF) ^ ((idx * 2654435761 + 0x9E3779B9) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    hi = (((bits56 >> 32) & 0xFFFFFFFF) ^ ((idx * 2246822519 + 0x85EBCA6B) & 0xFFFFFFFF)) & 0xFFFFFF
+    parity = (lo ^ hi ^ ((trit * 0x5A5) & 0xFFFFFFFF)) & 0x7FF
+    a = lo & _SS_MANTISSA
+    b = ((lo >> 23) | ((hi & 0x3FFF) << 9)) & _SS_MANTISSA
+    c = ((hi >> 14) | ((trit & 3) << 10) | (parity << 12)) & _SS_MANTISSA
+    return (_SS_PREFIX | a, _SS_PREFIX | b, _SS_PREFIX | c, _ss_pass_h_mac32(a, b, c, idx, key))
+
+
+def _ss_derive_subkeys(key16: bytes, domain: int) -> Tuple[Tuple[int, int, int, int], int]:
+    d01 = siphash24_128(key16, struct.pack("<I4sQ", domain, b"LANE", 0x5345414C32323439))
+    d23 = siphash24_128(key16, struct.pack("<I4sQ", domain, b"LAN2", 0x5345414C32323439))
+    dc = siphash24_128(key16, struct.pack("<I4sQ", domain, b"CARR", 0x5345414C32323439))
+    k0, k1 = struct.unpack("<2Q", d01)
+    k2, k3 = struct.unpack("<2Q", d23)
+    (ckey,) = struct.unpack_from("<I", dc, 0)
+    return (k0, k1, k2, k3), ckey
+
+
+def canonical_scene_pack_payload(scene_dir: Path) -> bytes:
+    """Canonical framing matching Rust state::canonical_scene_pack_payload."""
+    parts = [
+        (scene_dir / "consts.json").read_bytes(),
+        (scene_dir / "particles.bin").read_bytes(),
+        (scene_dir / "tables.bin").read_bytes(),
+    ]
+    out = bytearray()
+    for blob in parts:
+        out.extend(struct.pack("<Q", len(blob)))
+        out.extend(blob)
+    return bytes(out)
+
+
+def ss_seal_pack_224(
+    payload: bytes,
+    domain: int = SS_SEAL_DOMAIN_SCENE,
+    epoch: int = 1,
+    key16: bytes = DEFAULT_SCENE_SEAL_KEY,
+) -> bytes:
+    """Byte-exact 224 B IMP-9 seal (64 B Pass-H header + 160 B HWM1-ORACLE)."""
+    (k0, k1, k2, k3), ckey = _ss_derive_subkeys(key16, domain)
+    term_key = struct.pack("<2Q", k0 ^ k2, k1 ^ k3)
+    nbytes = len(payload)
+    count = (nbytes + 6) // 7 if nbytes else 1
+    sum_lo = 0
+    sum_hi = 0
+    for idx in range(count):
+        off = idx * 7
+        chunk = payload[off : min(off + 7, nbytes)] if off < nbytes else b""
+        bits56 = int.from_bytes(chunk, "little")
+        w0, w1, w2, w3 = _ss_pack_carrier(bits56, 0, idx, ckey)
+        td = siphash24_128(term_key, struct.pack("<Q4I", idx, w0, w1, w2, w3))
+        tlo, thi = struct.unpack("<2Q", td)
+        sum_lo = (sum_lo + tlo) & 0xFFFFFFFFFFFFFFFF
+        sum_hi = (sum_hi + thi) & 0xFFFFFFFFFFFFFFFF
+
+    hk = struct.pack("<2Q", k0 ^ 0x4845414445523031, k3 ^ 0x4845414445523032)
+    meta = (domain & 0xFFFFFFFF) | ((epoch & 0xFFFFFFFF) << 32)
+    tag = siphash24_128(hk, struct.pack("<4Q", sum_lo, sum_hi, nbytes, meta))
+    t0, t1 = struct.unpack("<2Q", tag)
+    hkey = ckey ^ 0x5345414C
+    m56 = (1 << 56) - 1
+    hbits = (
+        (nbytes & 0xFFFFFFFF) | ((domain & 0xFFFFFF) << 32),
+        ((domain >> 24) & 0xFF) | ((epoch & 0xFFFFFFFF) << 8) | ((t0 & 0xFFFF) << 40),
+        ((t0 >> 16) | (t1 << 48)) & m56,
+        t1 >> 8,
+    )
+    hdr64 = bytearray()
+    for j, hb in enumerate(hbits):
+        hdr64.extend(struct.pack("<4I", *_ss_pack_carrier(hb, 2, j, hkey)))
+    hdr64_bytes = bytes(hdr64)
+
+    world_root = hashlib.sha256(hdr64_bytes + struct.pack("<3Q", sum_lo, sum_hi, nbytes)).digest()
+    dk_chain = hashlib.sha256(b"DKCH" + world_root).digest()
+    prev_hash = hashlib.sha256(struct.pack("<I", domain)).digest()
+    m16 = _merkle16_sha256(hdr64_bytes)
+    prefix144 = struct.pack("<IIQ", _MAGIC_HWMO, domain, epoch) + dk_chain + prev_hash + world_root + m16
+    sip16 = siphash24_128(key16, prefix144)
+    return hdr64_bytes + prefix144 + sip16
+
+
+def ss_seal_verify_224(
+    seal224: bytes,
+    payload: bytes,
+    domain: int = SS_SEAL_DOMAIN_SCENE,
+    epoch: int = 1,
+    key16: bytes = DEFAULT_SCENE_SEAL_KEY,
+) -> Dict[str, Any]:
+    if len(seal224) != 224:
+        return {"ok": False, "status": "nonconforming_peer", "seal_bytes": len(seal224)}
+    expected = ss_seal_pack_224(payload, domain=domain, epoch=epoch, key16=key16)
+    ok = hashlib.sha256(seal224).digest() == hashlib.sha256(expected).digest() and seal224 == expected
+    return {
+        "ok": ok,
+        "status": "verified" if ok else "altered",
+        "seal_bytes": len(seal224),
+        "epoch": epoch,
+        "payload_bytes": len(payload),
+        "seal224_sha256": hashlib.sha256(seal224).hexdigest(),
+    }
+
+
+def normalize_physical_laws(raw_laws: Any) -> Dict[str, Any]:
+    """Normalize and validate optional general-purpose physical law descriptors."""
+    if not raw_laws:
+        return {}
+    if isinstance(raw_laws, list):
+        raw_laws = {name: {} for name in raw_laws}
+    if not isinstance(raw_laws, dict):
+        raise ValueError("laws specification must be a JSON object or list of law names")
+    out: Dict[str, Any] = {}
+    for name, params in raw_laws.items():
+        if name not in PHYSICAL_LAW_DEFAULTS:
+            raise ValueError(f"unsupported physical law descriptor: {name}")
+        merged = dict(PHYSICAL_LAW_DEFAULTS[name])
+        if isinstance(params, dict):
+            merged.update(params)
+        out[name] = merged
+    return out
+
 # Standard Oklab conversion matrices (Bjorn Ottosson)
 OKLAB_M1 = [
     [0.4122214708, 0.5363325363, 0.0514459929],
@@ -344,6 +601,9 @@ def build_scene_pack(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
         "oklab_m1_inv": OKLAB_M1_INV,
         "oklab_m2_inv": OKLAB_M2_INV,
     }
+    laws = normalize_physical_laws(spec.get("laws"))
+    if laws:
+        consts["laws"] = laws
     (out_dir / "consts.json").write_text(json.dumps(consts, indent=2) + "\n", encoding="utf-8")
 
     # 4. Write landscape & portrait camera tracks
@@ -358,6 +618,11 @@ def build_scene_pack(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
     (out_dir / "camera_landscape.bin").write_bytes(cam_l)
     (out_dir / "camera_portrait.bin").write_bytes(cam_p)
 
+    # 5. Write canonical 224 B IMP-9 incremental scene-pack seal (seal224.bin)
+    pack_payload = canonical_scene_pack_payload(out_dir)
+    seal224 = ss_seal_pack_224(pack_payload, domain=SS_SEAL_DOMAIN_SCENE, epoch=1)
+    (out_dir / "seal224.bin").write_bytes(seal224)
+
     return {
         "ok": True,
         "scene_dir": str(out_dir),
@@ -368,6 +633,9 @@ def build_scene_pack(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
         "tables_bytes": len(tbuf),
         "camera_landscape_bytes": len(cam_l),
         "particles_sha256": hashlib.sha256(pbuf).hexdigest(),
+        "laws": sorted(laws.keys()),
+        "seal224_bytes": len(seal224),
+        "seal224_sha256": hashlib.sha256(seal224).hexdigest(),
     }
 
 
@@ -377,6 +645,11 @@ def inspect_scene_pack(scene_dir: Path) -> Dict[str, Any]:
     tb = (scene_dir / "tables.bin").stat().st_size
     cuts = sorted(p.stem.replace("camera_", "") for p in scene_dir.glob("camera_*.bin"))
     cam_counts = {c: (scene_dir / f"camera_{c}.bin").stat().st_size // 160 for c in cuts}
+    seal_path = scene_dir / "seal224.bin"
+    seal_info: Dict[str, Any] = {"present": False}
+    if seal_path.is_file():
+        res = ss_seal_verify_224(seal_path.read_bytes(), canonical_scene_pack_payload(scene_dir))
+        seal_info = {"present": True, **res}
     return {
         "scene_dir": str(scene_dir),
         "lattice_modulus": consts["lattice_modulus"],
@@ -386,6 +659,8 @@ def inspect_scene_pack(scene_dir: Path) -> Dict[str, Any]:
         "tables_bytes": tb,
         "total_pack_bytes": pb + tb + sum((scene_dir / f"camera_{c}.bin").stat().st_size for c in cuts),
         "cuts": cam_counts,
+        "laws": sorted((consts.get("laws") or {}).keys()),
+        "seal224": seal_info,
     }
 
 
@@ -402,9 +677,17 @@ def main() -> int:
     b.add_argument("--particles", type=int, default=0, help="Override total flow particle count")
     b.add_argument("--frames", type=int, default=0, help="Override camera track frame count")
     b.add_argument("--seed", type=int, default=-1, help="Override deterministic PRNG seed")
+    b.add_argument(
+        "--laws",
+        default="",
+        help="Optional comma-separated physical laws (abeles,bragg,km,murray,wulff,planck_rte,sphere144 or 'all')",
+    )
 
-    ins = sub.add_parser("inspect", help="Inspect an existing Softspace scene pack")
+    ins = sub.add_parser("inspect", help="Inspect an existing softspace scene pack")
     ins.add_argument("scene_dir")
+
+    vs = sub.add_parser("verify-seal", help="Verify a scene pack's 224 B incremental seal")
+    vs.add_argument("scene_dir")
 
     args = ap.parse_args()
     if args.cmd == "presets":
@@ -413,6 +696,15 @@ def main() -> int:
     if args.cmd == "inspect":
         print(json.dumps(inspect_scene_pack(Path(args.scene_dir)), indent=2))
         return 0
+    if args.cmd == "verify-seal":
+        sdir = Path(args.scene_dir)
+        seal_file = sdir / "seal224.bin"
+        if not seal_file.is_file():
+            print(json.dumps({"ok": False, "status": "state_mismatch", "reason": "seal224_missing"}, indent=2))
+            return 1
+        res = ss_seal_verify_224(seal_file.read_bytes(), canonical_scene_pack_payload(sdir))
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
     if args.cmd == "build":
         spec = dict(PRESETS[args.preset])
         if args.spec:
@@ -424,6 +716,16 @@ def main() -> int:
             spec["frames"] = args.frames
         if args.seed >= 0:
             spec["seed"] = args.seed
+        if args.laws:
+            law_names = (
+                sorted(PHYSICAL_LAW_DEFAULTS.keys())
+                if args.laws.strip().lower() == "all"
+                else [x.strip() for x in args.laws.split(",") if x.strip()]
+            )
+            existing = dict(spec.get("laws") or {}) if isinstance(spec.get("laws"), dict) else {}
+            for ln in law_names:
+                existing.setdefault(ln, {})
+            spec["laws"] = existing
         print(json.dumps(build_scene_pack(spec, Path(args.out)), indent=2))
         return 0
     return 2

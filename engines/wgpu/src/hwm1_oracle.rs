@@ -814,3 +814,515 @@ pub fn verify_optics_hwm1_frame(
         pulse_hash128_hex,
     }
 }
+
+// ============================================================================
+// IMP-9: O(changed) 224 B Incremental Scene-Pack Seal (`ss_seal_*`)
+// 64 B 4-carrier Pass-H header + 160 B `SsHwm1Oracle160` envelope = 224 B.
+// Byte-exact parity with `src/scene_builder.py` (`ss_seal_pack_224`).
+// ============================================================================
+
+pub const SS_SEAL_HEADER64_BYTES: usize = 64;
+pub const SS_SEAL_224_BYTES: usize = SS_SEAL_HEADER64_BYTES + HWM1_ORACLE160_BYTES; // 224
+pub const SS_SEAL_DOMAIN_SCENE: u32 = 0x4452_5343; // 'DRSC'
+pub const DEFAULT_SCENE_SEAL_KEY: [u8; 16] = *b"DENSERENDER224S9";
+
+const SS_PASS_H_PREFIX: u32 = 0x3f00_0000;
+const SS_PASS_H_MANTISSA: u32 = 0x007f_ffff;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SsCarrier16 {
+    pub w: [u32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SsDigest128 {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsSealPatchEntry {
+    pub index: u32,
+    pub xor_carrier: SsCarrier16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsSealPatch {
+    pub before: [SsCarrier16; 4],
+    pub after: [SsCarrier16; 4],
+    pub entries: Vec<SsSealPatchEntry>,
+    pub nbytes: usize,
+    pub delta: SsDigest128,
+    pub domain: u32,
+    pub from_epoch: u32,
+    pub to_epoch: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SsSealVault {
+    pub header: [SsCarrier16; 4],
+    pub particles: Vec<SsCarrier16>,
+    pub nbytes: usize,
+    pub domain: u32,
+    pub epoch: u32,
+    pub carrier_key: u32,
+    pub k: [u64; 4],
+    pub sum: SsDigest128,
+    pub sip_key: [u8; 16],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsSeal224VerifyResult {
+    pub ok: bool,
+    pub status: VerifyStatus,
+    pub reason: &'static str,
+    pub seal_bytes: usize,
+    pub epoch: u32,
+    pub nbytes: usize,
+    pub digest_hex: String,
+}
+
+#[inline]
+fn ss_pass_h_mac32(m0: u32, m1: u32, m2: u32, idx: u32, key: u32) -> u32 {
+    let mut a = m0 ^ key.wrapping_add(0x9e37_79b9);
+    let mut b = m1 ^ idx.wrapping_mul(2_654_435_761).wrapping_add(0x85eb_ca6b);
+    let mut c = m2 ^ (key ^ idx).wrapping_mul(2_246_822_519).wrapping_add(0xc2b2_ae35);
+    a = a.wrapping_add(b);
+    c = (c ^ a).rotate_right(13);
+    b = b.wrapping_add(c);
+    a = (a ^ b).rotate_right(7);
+    c = c.wrapping_add(a);
+    b = (b ^ c).rotate_right(17);
+    a = a.wrapping_add(b);
+    c = (c ^ a).rotate_right(11);
+    (a ^ b ^ c).wrapping_mul(0x27d4_eb2f)
+}
+
+#[inline]
+pub fn ss_pack_carrier(bits56: u64, trit: u32, idx: u32, key: u32) -> SsCarrier16 {
+    let lo = (bits56 as u32) ^ idx.wrapping_mul(2_654_435_761).wrapping_add(0x9e37_79b9);
+    let hi = (((bits56 >> 32) as u32)
+        ^ idx.wrapping_mul(2_246_822_519).wrapping_add(0x85eb_ca6b))
+        & 0x00ff_ffff;
+    let parity = (lo ^ hi ^ trit.wrapping_mul(0x5a5)) & 0x7ff;
+    let a = lo & SS_PASS_H_MANTISSA;
+    let b = (lo >> 23) | ((hi & 0x3fff) << 9);
+    let c = (hi >> 14) | ((trit & 3) << 10) | (parity << 12);
+    SsCarrier16 {
+        w: [
+            SS_PASS_H_PREFIX | a,
+            SS_PASS_H_PREFIX | b,
+            SS_PASS_H_PREFIX | c,
+            ss_pass_h_mac32(a, b, c, idx, key),
+        ],
+    }
+}
+
+#[inline]
+pub fn ss_valid_carrier(p: SsCarrier16, trit: u32, idx: u32, key: u32) -> bool {
+    let a = p.w[0] & SS_PASS_H_MANTISSA;
+    let b = p.w[1] & SS_PASS_H_MANTISSA;
+    let c = p.w[2] & SS_PASS_H_MANTISSA;
+    let lo = a | (b << 23);
+    let hi = (b >> 9) | ((c & 1023) << 14);
+    let diff = ((p.w[0] & !SS_PASS_H_MANTISSA) ^ SS_PASS_H_PREFIX)
+        | ((p.w[1] & !SS_PASS_H_MANTISSA) ^ SS_PASS_H_PREFIX)
+        | ((p.w[2] & !SS_PASS_H_MANTISSA) ^ SS_PASS_H_PREFIX)
+        | (((c >> 10) & 3) ^ trit)
+        | ((c >> 12) ^ ((lo ^ hi ^ trit.wrapping_mul(0x5a5)) & 2047))
+        | (p.w[3] ^ ss_pass_h_mac32(a, b, c, idx, key));
+    std::hint::black_box(diff) == 0
+}
+
+#[inline]
+fn ss_extract_carrier(p: SsCarrier16, idx: u32) -> u64 {
+    let a = p.w[0] & SS_PASS_H_MANTISSA;
+    let b = p.w[1] & SS_PASS_H_MANTISSA;
+    let c = p.w[2] & SS_PASS_H_MANTISSA;
+    let lo = (a | (b << 23)) ^ idx.wrapping_mul(2_654_435_761).wrapping_add(0x9e37_79b9);
+    let hi = ((b >> 9) | ((c & 1023) << 14))
+        ^ idx.wrapping_mul(2_246_822_519).wrapping_add(0x85eb_ca6b);
+    (lo as u64) | (((hi & 0x00ff_ffff) as u64) << 32)
+}
+
+#[inline]
+fn ss_load_payload7(slice: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for (i, &b) in slice.iter().take(7).enumerate() {
+        v |= (b as u64) << (8 * i);
+    }
+    v
+}
+
+#[inline]
+fn ss_group_count(nbytes: usize) -> usize {
+    if nbytes == 0 {
+        1
+    } else {
+        nbytes.div_ceil(7)
+    }
+}
+
+fn ss_derive_seal_subkeys(key: &[u8; 16], domain: u32) -> ([u64; 4], u32) {
+    let mut msg = [0u8; 16];
+    msg[0..4].copy_from_slice(&domain.to_le_bytes());
+    msg[4..8].copy_from_slice(b"LANE");
+    msg[8..16].copy_from_slice(&0x5345_414c_3232_3439u64.to_le_bytes());
+    let d01 = siphash24_128(key, &msg);
+    msg[4..8].copy_from_slice(b"LAN2");
+    let d23 = siphash24_128(key, &msg);
+    msg[4..8].copy_from_slice(b"CARR");
+    let dc = siphash24_128(key, &msg);
+    (
+        [
+            load_u64_le(&d01[0..8]),
+            load_u64_le(&d01[8..16]),
+            load_u64_le(&d23[0..8]),
+            load_u64_le(&d23[8..16]),
+        ],
+        u32::from_le_bytes([dc[0], dc[1], dc[2], dc[3]]),
+    )
+}
+
+#[inline]
+fn ss_seal_term(k: &[u64; 4], idx: usize, p: SsCarrier16) -> SsDigest128 {
+    let mut sk = [0u8; 16];
+    sk[0..8].copy_from_slice(&(k[0] ^ k[2]).to_le_bytes());
+    sk[8..16].copy_from_slice(&(k[1] ^ k[3]).to_le_bytes());
+    let mut msg = [0u8; 24];
+    msg[0..8].copy_from_slice(&(idx as u64).to_le_bytes());
+    for (j, &w) in p.w.iter().enumerate() {
+        msg[8 + j * 4..12 + j * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let out = siphash24_128(&sk, &msg);
+    SsDigest128 {
+        lo: load_u64_le(&out[0..8]),
+        hi: load_u64_le(&out[8..16]),
+    }
+}
+
+fn ss_seal_make_header(
+    k: &[u64; 4],
+    carrier_key: u32,
+    nbytes: usize,
+    domain: u32,
+    epoch: u32,
+    sum: SsDigest128,
+) -> [SsCarrier16; 4] {
+    let mut hk = [0u8; 16];
+    hk[0..8].copy_from_slice(&(k[0] ^ 0x4845_4144_4552_3031u64).to_le_bytes());
+    hk[8..16].copy_from_slice(&(k[3] ^ 0x4845_4144_4552_3032u64).to_le_bytes());
+    let mut msg = [0u8; 32];
+    msg[0..8].copy_from_slice(&sum.lo.to_le_bytes());
+    msg[8..16].copy_from_slice(&sum.hi.to_le_bytes());
+    msg[16..24].copy_from_slice(&(nbytes as u64).to_le_bytes());
+    let meta = (domain as u64) | ((epoch as u64) << 32);
+    msg[24..32].copy_from_slice(&meta.to_le_bytes());
+    let tag = siphash24_128(&hk, &msg);
+    let t0 = load_u64_le(&tag[0..8]);
+    let t1 = load_u64_le(&tag[8..16]);
+    let hkey = carrier_key ^ 0x5345_414c;
+    let m56 = (1u64 << 56) - 1;
+    let bits = [
+        ((nbytes as u64) & 0xffff_ffff) | (((domain & 0x00ff_ffff) as u64) << 32),
+        ((domain >> 24) as u64) | ((epoch as u64) << 8) | ((t0 & 0xffff) << 40),
+        ((t0 >> 16) | (t1 << 48)) & m56,
+        t1 >> 8,
+    ];
+    [
+        ss_pack_carrier(bits[0], 2, 0, hkey),
+        ss_pack_carrier(bits[1], 2, 1, hkey),
+        ss_pack_carrier(bits[2], 2, 2, hkey),
+        ss_pack_carrier(bits[3], 2, 3, hkey),
+    ]
+}
+
+fn ss_header_to_bytes(hdr: &[SsCarrier16; 4]) -> [u8; SS_SEAL_HEADER64_BYTES] {
+    let mut out = [0u8; SS_SEAL_HEADER64_BYTES];
+    for (j, c) in hdr.iter().enumerate() {
+        for (i, &w) in c.w.iter().enumerate() {
+            let off = j * 16 + i * 4;
+            out[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    out
+}
+
+pub fn ss_seal_init(data: &[u8], domain: u32, epoch: u32, key: &[u8; 16]) -> SsSealVault {
+    let (k, carrier_key) = ss_derive_seal_subkeys(key, domain);
+    let count = ss_group_count(data.len());
+    let mut particles = Vec::with_capacity(count);
+    let mut sum = SsDigest128::default();
+    for i in 0..count {
+        let off = i * 7;
+        let slice = if off < data.len() {
+            &data[off..(off + 7).min(data.len())]
+        } else {
+            &[]
+        };
+        let c = ss_pack_carrier(ss_load_payload7(slice), 0, i as u32, carrier_key);
+        let term = ss_seal_term(&k, i, c);
+        sum.lo = sum.lo.wrapping_add(term.lo);
+        sum.hi = sum.hi.wrapping_add(term.hi);
+        particles.push(c);
+    }
+    let header = ss_seal_make_header(&k, carrier_key, data.len(), domain, epoch, sum);
+    SsSealVault {
+        header,
+        particles,
+        nbytes: data.len(),
+        domain,
+        epoch,
+        carrier_key,
+        k,
+        sum,
+        sip_key: *key,
+    }
+}
+
+/// O(changed) range commit: updates ONLY carriers intersecting `[offset..offset + data.len())`,
+/// updating the additive 128-bit digest via one subtract + one add per modified carrier, and
+/// returning a sparse involutory `SsSealPatch` for bit-exact undo/redo.
+pub fn ss_seal_commit_range(
+    v: &mut SsSealVault,
+    from_epoch: u32,
+    to_epoch: u32,
+    offset: usize,
+    data: &[u8],
+) -> Result<SsSealPatch, &'static str> {
+    if v.epoch != from_epoch {
+        return Err("epoch_mismatch");
+    }
+    if offset.checked_add(data.len()).map_or(true, |end| end > v.nbytes) {
+        return Err("range_out_of_bounds");
+    }
+    let expected_hdr = ss_seal_make_header(&v.k, v.carrier_key, v.nbytes, v.domain, from_epoch, v.sum);
+    if !ct_memeq(&ss_header_to_bytes(&v.header), &ss_header_to_bytes(&expected_hdr)) {
+        return Err("header_altered");
+    }
+
+    let before = v.header;
+    let mut entries = Vec::new();
+    let mut delta = SsDigest128::default();
+
+    if !data.is_empty() {
+        let first = offset / 7;
+        let last = (offset + data.len() - 1) / 7;
+        for idx in first..=last {
+            let old_c = v.particles[idx];
+            if !ss_valid_carrier(old_c, 0, idx as u32, v.carrier_key) {
+                return Err("carrier_altered");
+            }
+            let mut pay7 = ss_extract_carrier(old_c, idx as u32).to_le_bytes();
+            let grp_start = idx * 7;
+            let grp_len = (v.nbytes - grp_start).min(7);
+            let lo_b = offset.max(grp_start);
+            let hi_b = (offset + data.len()).min(grp_start + grp_len);
+            for b in lo_b..hi_b {
+                pay7[b - grp_start] = data[b - offset];
+            }
+            let new_c = ss_pack_carrier(ss_load_payload7(&pay7[..grp_len]), 0, idx as u32, v.carrier_key);
+            if new_c != old_c {
+                let old_t = ss_seal_term(&v.k, idx, old_c);
+                let new_t = ss_seal_term(&v.k, idx, new_c);
+                let dlo = new_t.lo.wrapping_sub(old_t.lo);
+                let dhi = new_t.hi.wrapping_sub(old_t.hi);
+                delta.lo = delta.lo.wrapping_add(dlo);
+                delta.hi = delta.hi.wrapping_add(dhi);
+                v.particles[idx] = new_c;
+                entries.push(SsSealPatchEntry {
+                    index: idx as u32,
+                    xor_carrier: SsCarrier16 {
+                        w: [
+                            old_c.w[0] ^ new_c.w[0],
+                            old_c.w[1] ^ new_c.w[1],
+                            old_c.w[2] ^ new_c.w[2],
+                            old_c.w[3] ^ new_c.w[3],
+                        ],
+                    },
+                });
+            }
+        }
+    }
+
+    v.sum.lo = v.sum.lo.wrapping_add(delta.lo);
+    v.sum.hi = v.sum.hi.wrapping_add(delta.hi);
+    v.epoch = to_epoch;
+    v.header = ss_seal_make_header(&v.k, v.carrier_key, v.nbytes, v.domain, to_epoch, v.sum);
+
+    Ok(SsSealPatch {
+        before,
+        after: v.header,
+        entries,
+        nbytes: v.nbytes,
+        delta,
+        domain: v.domain,
+        from_epoch,
+        to_epoch,
+    })
+}
+
+/// Applies a sparse patch at `from_epoch` or bit-exact undoes it at `to_epoch`. Fail-closed.
+pub fn ss_seal_patch_toggle(v: &mut SsSealVault, p: &SsSealPatch) -> Result<(), &'static str> {
+    if v.domain != p.domain || v.nbytes != p.nbytes {
+        return Err("patch_shape_mismatch");
+    }
+    let forward = if v.epoch == p.from_epoch
+        && ct_memeq(&ss_header_to_bytes(&v.header), &ss_header_to_bytes(&p.before))
+    {
+        true
+    } else if v.epoch == p.to_epoch
+        && ct_memeq(&ss_header_to_bytes(&v.header), &ss_header_to_bytes(&p.after))
+    {
+        false
+    } else {
+        return Err("patch_epoch_or_header_mismatch");
+    };
+
+    for e in &p.entries {
+        let idx = e.index as usize;
+        if idx >= v.particles.len() {
+            return Err("patch_index_oob");
+        }
+        let cur = v.particles[idx];
+        let next = SsCarrier16 {
+            w: [
+                cur.w[0] ^ e.xor_carrier.w[0],
+                cur.w[1] ^ e.xor_carrier.w[1],
+                cur.w[2] ^ e.xor_carrier.w[2],
+                cur.w[3] ^ e.xor_carrier.w[3],
+            ],
+        };
+        if !ss_valid_carrier(next, 0, e.index, v.carrier_key) {
+            return Err("patch_carrier_altered");
+        }
+        v.particles[idx] = next;
+    }
+
+    if forward {
+        v.sum.lo = v.sum.lo.wrapping_add(p.delta.lo);
+        v.sum.hi = v.sum.hi.wrapping_add(p.delta.hi);
+        v.epoch = p.to_epoch;
+        v.header = p.after;
+    } else {
+        v.sum.lo = v.sum.lo.wrapping_sub(p.delta.lo);
+        v.sum.hi = v.sum.hi.wrapping_sub(p.delta.hi);
+        v.epoch = p.from_epoch;
+        v.header = p.before;
+    }
+    Ok(())
+}
+
+/// Full constant-time audit of every carrier MAC, additive 128-bit digest sum, and 64 B header.
+pub fn ss_seal_verify(v: &SsSealVault, expected_epoch: u32) -> bool {
+    if v.epoch != expected_epoch {
+        return false;
+    }
+    let mut sum = SsDigest128::default();
+    for (idx, &c) in v.particles.iter().enumerate() {
+        if !ss_valid_carrier(c, 0, idx as u32, v.carrier_key) {
+            return false;
+        }
+        let t = ss_seal_term(&v.k, idx, c);
+        sum.lo = sum.lo.wrapping_add(t.lo);
+        sum.hi = sum.hi.wrapping_add(t.hi);
+    }
+    if sum != v.sum {
+        return false;
+    }
+    let expected = ss_seal_make_header(&v.k, v.carrier_key, v.nbytes, v.domain, expected_epoch, sum);
+    ct_memeq(&ss_header_to_bytes(&v.header), &ss_header_to_bytes(&expected))
+}
+
+/// Packs the canonical 224 B incremental seal (`64 B` Pass-H header + `160 B` `HWM1-ORACLE`).
+pub fn ss_seal_pack_224(v: &SsSealVault) -> [u8; SS_SEAL_224_BYTES] {
+    let hdr64 = ss_header_to_bytes(&v.header);
+    let mut wr_in = [0u8; 88];
+    wr_in[0..64].copy_from_slice(&hdr64);
+    wr_in[64..72].copy_from_slice(&v.sum.lo.to_le_bytes());
+    wr_in[72..80].copy_from_slice(&v.sum.hi.to_le_bytes());
+    wr_in[80..88].copy_from_slice(&(v.nbytes as u64).to_le_bytes());
+    let world_root = sha256(&wr_in);
+    let dk_chain = dk_chain_advance(&world_root);
+    let prev_hash = sha256(&v.domain.to_le_bytes());
+    let oracle160 = seal_hwm1_oracle160(
+        v.domain,
+        v.epoch as u64,
+        &dk_chain,
+        &prev_hash,
+        &world_root,
+        &hdr64,
+        &v.sip_key,
+    );
+    let mut out = [0u8; SS_SEAL_224_BYTES];
+    out[0..64].copy_from_slice(&hdr64);
+    out[64..224].copy_from_slice(&oracle160);
+    out
+}
+
+/// Fail-closed verification of a 224 B incremental scene-pack seal against raw payload bytes.
+pub fn ss_seal_verify_224(
+    seal224: &[u8],
+    payload: &[u8],
+    domain: u32,
+    expected_epoch: u32,
+    key: &[u8; 16],
+) -> SsSeal224VerifyResult {
+    if seal224.len() != SS_SEAL_224_BYTES {
+        return SsSeal224VerifyResult {
+            ok: false,
+            status: VerifyStatus::NonconformingPeer,
+            reason: "seal224_length_mismatch",
+            seal_bytes: seal224.len(),
+            epoch: 0,
+            nbytes: payload.len(),
+            digest_hex: String::new(),
+        };
+    }
+    let vault = ss_seal_init(payload, domain, expected_epoch, key);
+    let expected = ss_seal_pack_224(&vault);
+    let oracle_res = verify_hwm1_oracle160(&seal224[64..224], &seal224[0..64], key);
+    let hkey = vault.carrier_key ^ 0x5345_414c;
+    let mut hdr_ok = true;
+    for j in 0..4 {
+        let mut w = [0u32; 4];
+        for i in 0..4 {
+            let off = j * 16 + i * 4;
+            w[i] = u32::from_le_bytes([seal224[off], seal224[off + 1], seal224[off + 2], seal224[off + 3]]);
+        }
+        if !ss_valid_carrier(SsCarrier16 { w }, 2, j as u32, hkey) {
+            hdr_ok = false;
+        }
+    }
+    let mut sum_bytes = [0u8; 16];
+    sum_bytes[0..8].copy_from_slice(&vault.sum.lo.to_le_bytes());
+    sum_bytes[8..16].copy_from_slice(&vault.sum.hi.to_le_bytes());
+    let digest_hex = hex_encode(&sum_bytes);
+
+    if !hdr_ok || !oracle_res.ok || !ct_memeq(seal224, &expected) {
+        return SsSeal224VerifyResult {
+            ok: false,
+            status: VerifyStatus::Altered,
+            reason: if !hdr_ok {
+                "seal224_header_carrier_altered"
+            } else if !oracle_res.ok {
+                oracle_res.reason
+            } else {
+                "seal224_payload_or_envelope_mismatch"
+            },
+            seal_bytes: seal224.len(),
+            epoch: expected_epoch,
+            nbytes: payload.len(),
+            digest_hex,
+        };
+    }
+    SsSeal224VerifyResult {
+        ok: true,
+        status: VerifyStatus::Verified,
+        reason: "ok",
+        seal_bytes: seal224.len(),
+        epoch: expected_epoch,
+        nbytes: payload.len(),
+        digest_hex,
+    }
+}
