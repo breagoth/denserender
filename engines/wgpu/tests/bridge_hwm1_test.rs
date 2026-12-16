@@ -313,7 +313,7 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
     assert!(caps.hwm1_oracle);
     assert_eq!(caps.render_endpoint, expected_render_ep);
 
-    // 2. POST /v1/render at 4K (3840x2160) across chained ticks (Modes 1 & Cycle 91 Mode 3) & verify 160 B HWM1-ORACLE
+    // 2. POST /v1/render at 4K (3840x2160) across chained ticks (Modes 1 & Mode 3) & verify 160 B HWM1-ORACLE
     let mut prev_pulse = [0u8; 16];
     let mut first_4k_sha = String::new();
     let mut second_4k_sha = String::new();
@@ -457,7 +457,6 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
             scene_gen: 1,
             format: Some("rgba8".to_string()),
             uniforms: vec![m as f64, 3840.0, 2160.0, 0.5],
-            laws: None,
         };
         assert!(req.validate(BRIDGE_MAX_WIDTH, BRIDGE_MAX_HEIGHT).is_ok());
     }
@@ -471,7 +470,6 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
             scene_gen: 1,
             format: Some("rgba8".to_string()),
             uniforms: vec![bad_m as f64, 3840.0, 2160.0, 0.5],
-            laws: None,
         };
         assert_eq!(
             req.validate(BRIDGE_MAX_WIDTH, BRIDGE_MAX_HEIGHT).unwrap_err(),

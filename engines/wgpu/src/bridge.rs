@@ -19,7 +19,6 @@ use crate::hwm1_oracle::{
     OpticsHwm1SealInput, OpticsHwm1VerifyOptions, DEFAULT_OPTICS_COMMIT_KEY,
     DEFAULT_OPTICS_HOP_KEY, OPTICS_SHARD_COUNT, SS_SEAL_224_BYTES,
 };
-use crate::state::{PhysicalLawDescriptors, SUPPORTED_PHYSICAL_LAWS};
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -157,8 +156,6 @@ pub struct BridgeCapabilities {
     pub hwm1_oracle: bool,
     #[serde(default)]
     pub incremental_seal_bytes: usize,
-    #[serde(default)]
-    pub physical_laws: Vec<String>,
     pub render_endpoint: String,
 }
 
@@ -175,8 +172,6 @@ pub struct RenderRequest {
     #[serde(default)]
     pub format: Option<String>,
     pub uniforms: Vec<f64>,
-    #[serde(default)]
-    pub laws: Option<PhysicalLawDescriptors>,
 }
 
 #[derive(Debug, Clone)]
@@ -252,9 +247,6 @@ impl RenderRequest {
             }
             uniforms[i] = f;
         }
-        if let Some(ref laws) = self.laws {
-            laws.validate()?;
-        }
         Ok(ValidatedRenderRequest {
             width: self.width as u32,
             height: self.height as u32,
@@ -325,7 +317,7 @@ fn ss_cos(rad: f32) -> f32 {
     return ss_sin_turns(rad * 0.15915494 + 0.25);
 }
 
-// Cycle 91 Mode 3: EWA anisotropic Gaussian surfels on a golden-angle Vogel phyllotaxis dome
+// Mode 3: EWA anisotropic Gaussian surfels on a golden-angle Vogel phyllotaxis dome
 // (Fibonacci parastichy lag window {-13,-8,-5,-3,-2,-1,0,1,2,3,5,8,13}).
 fn eval_mode3_phyllotaxis_ewa(cx: f32, cy: f32, phase: f32, yaw: f32, pitch: f32, ap: f32) -> vec3<f32> {
     let tilt = 1.0 + 0.14 * clamp(pitch, -1.0, 1.0);
@@ -1097,7 +1089,6 @@ impl BridgeServer {
             formats: vec!["rgba8".to_string(), "bgra8".to_string()],
             hwm1_oracle: true,
             incremental_seal_bytes: SS_SEAL_224_BYTES,
-            physical_laws: SUPPORTED_PHYSICAL_LAWS.iter().map(|s| s.to_string()).collect(),
             render_endpoint: format!("{}/v1/render", base_url),
         };
         Ok(Self {

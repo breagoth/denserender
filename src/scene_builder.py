@@ -27,50 +27,6 @@ LATTICE_SHIFT = 16
 MMOD = UNITS_PER_PERIOD << LATTICE_SHIFT  # 1,474,560,000
 TABLE_N = 16384
 
-# General-purpose optional 7 physical optical/geometry law defaults matching
-# softspace_laws_wasm.h and engines/wgpu/src/state.rs (never narrowed to one scene).
-PHYSICAL_LAW_DEFAULTS: Dict[str, Dict[str, Any]] = {
-    "abeles": {
-        "n_high": 1.54,
-        "n_low": 1.38,
-        "d_high_nm": 92.0,
-        "d_low_nm": 128.0,
-        "incidence_rad": 0.42,
-    },
-    "bragg": {
-        "n_high": 1.80,
-        "n_low": 1.35,
-        "design_wavelength_nm": 550.0,
-        "periods": 12,
-        "incidence_rad": 0.25,
-    },
-    "km": {
-        "k_over_s": 0.35,
-        "optical_thickness_sd": 2.40,
-        "bg_reflectance": 0.12,
-    },
-    "murray": {
-        "cost_exponent_alpha": 2.0,
-        "daughter_flow_split": 0.50,
-    },
-    "wulff": {
-        "gamma_100": [1.0, 1.0, 1.0],
-        "ratio_110": 1.15,
-        "ratio_111": 1.05,
-    },
-    "planck_rte": {
-        "temperature_k": 2800.0,
-        "kappa_a": 1.40,
-        "kappa_s": 0.60,
-        "path_length_m": 0.40,
-    },
-    "sphere144": {
-        "node_idx": 50,
-        "stereo_baseline_m": 1.0,
-        "mobius_w1": 1,
-    },
-}
-
 SS_SEAL_DOMAIN_SCENE = 0x44525343  # 'DRSC'
 DEFAULT_SCENE_SEAL_KEY = b"DENSERENDER224S9"
 _SS_PREFIX = 0x3F000000
@@ -265,24 +221,6 @@ def ss_seal_verify_224(
         "seal224_sha256": hashlib.sha256(seal224).hexdigest(),
     }
 
-
-def normalize_physical_laws(raw_laws: Any) -> Dict[str, Any]:
-    """Normalize and validate optional general-purpose physical law descriptors."""
-    if not raw_laws:
-        return {}
-    if isinstance(raw_laws, list):
-        raw_laws = {name: {} for name in raw_laws}
-    if not isinstance(raw_laws, dict):
-        raise ValueError("laws specification must be a JSON object or list of law names")
-    out: Dict[str, Any] = {}
-    for name, params in raw_laws.items():
-        if name not in PHYSICAL_LAW_DEFAULTS:
-            raise ValueError(f"unsupported physical law descriptor: {name}")
-        merged = dict(PHYSICAL_LAW_DEFAULTS[name])
-        if isinstance(params, dict):
-            merged.update(params)
-        out[name] = merged
-    return out
 
 # Standard Oklab conversion matrices (Bjorn Ottosson)
 OKLAB_M1 = [
@@ -601,9 +539,6 @@ def build_scene_pack(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
         "oklab_m1_inv": OKLAB_M1_INV,
         "oklab_m2_inv": OKLAB_M2_INV,
     }
-    laws = normalize_physical_laws(spec.get("laws"))
-    if laws:
-        consts["laws"] = laws
     (out_dir / "consts.json").write_text(json.dumps(consts, indent=2) + "\n", encoding="utf-8")
 
     # 4. Write landscape & portrait camera tracks
@@ -633,7 +568,6 @@ def build_scene_pack(spec: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
         "tables_bytes": len(tbuf),
         "camera_landscape_bytes": len(cam_l),
         "particles_sha256": hashlib.sha256(pbuf).hexdigest(),
-        "laws": sorted(laws.keys()),
         "seal224_bytes": len(seal224),
         "seal224_sha256": hashlib.sha256(seal224).hexdigest(),
     }
@@ -659,7 +593,6 @@ def inspect_scene_pack(scene_dir: Path) -> Dict[str, Any]:
         "tables_bytes": tb,
         "total_pack_bytes": pb + tb + sum((scene_dir / f"camera_{c}.bin").stat().st_size for c in cuts),
         "cuts": cam_counts,
-        "laws": sorted((consts.get("laws") or {}).keys()),
         "seal224": seal_info,
     }
 
@@ -677,11 +610,6 @@ def main() -> int:
     b.add_argument("--particles", type=int, default=0, help="Override total flow particle count")
     b.add_argument("--frames", type=int, default=0, help="Override camera track frame count")
     b.add_argument("--seed", type=int, default=-1, help="Override deterministic PRNG seed")
-    b.add_argument(
-        "--laws",
-        default="",
-        help="Optional comma-separated physical laws (abeles,bragg,km,murray,wulff,planck_rte,sphere144 or 'all')",
-    )
 
     ins = sub.add_parser("inspect", help="Inspect an existing softspace scene pack")
     ins.add_argument("scene_dir")
@@ -716,16 +644,6 @@ def main() -> int:
             spec["frames"] = args.frames
         if args.seed >= 0:
             spec["seed"] = args.seed
-        if args.laws:
-            law_names = (
-                sorted(PHYSICAL_LAW_DEFAULTS.keys())
-                if args.laws.strip().lower() == "all"
-                else [x.strip() for x in args.laws.split(",") if x.strip()]
-            )
-            existing = dict(spec.get("laws") or {}) if isinstance(spec.get("laws"), dict) else {}
-            for ln in law_names:
-                existing.setdefault(ln, {})
-            spec["laws"] = existing
         print(json.dumps(build_scene_pack(spec, Path(args.out)), indent=2))
         return 0
     return 2
