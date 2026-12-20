@@ -1,6 +1,6 @@
 # denserender mark primitive
 
-the denserender mark is the binary fresnel zone plate through its fifth zone. the plate is the pattern `t(r) = sign cos(π r² / r_1²)`, and the mark draws its first five zone boundaries as circles in one evenodd path.
+the denserender mark is the binary fresnel zone plate through its fifth zone. the plate is the pattern `t(r) = sign sin(π r² / r_1²)`, and the mark draws its first five zone boundaries as circles in one evenodd path.
 
 ## frame
 
@@ -10,10 +10,11 @@ the denserender mark is the binary fresnel zone plate through its fifth zone. th
 
 ## construction
 
-- the plate changes sign where `r² / r_1²` is an integer, so boundary `n` sits at `r_n = r_1 √n`
+- `sin(π r² / r_1²)` changes sign where `r² / r_1²` is an integer, so boundary `n` sits at `r_n = r_1 √n`, and the sign is positive in zones 1, 3 and 5
 - `r_1 = 377 / (2 √5) = 84.300`, and the five boundaries fall at `84.300`, `119.218`, `146.011`, `168.600` and `188.500`
 - every zone holds the same area `π r_1² = 22,325.571`, so ink zones 1, 3 and 5 cover three fifths of the disc
-- zone widths run `84.300` (the central radius), `34.918`, `26.794`, `22.588` and `19.901`; zone `n` has width `r_1 (√n - √(n - 1))`, which narrows as `r_1 / (2 √n)`
+- zone widths run `84.300` (the central radius), `34.918`, `26.794`, `22.588` and `19.900`; zone `n` has width `r_1 (√n - √(n - 1))`, which narrows as `r_1 / (2 √n)`
+- five zones are the fewest that show the narrowing across two rings; the outer ring's width of `19.900` is the narrowing itself
 - evenodd parity counts the circles that enclose a point, and the count is odd in zones 1, 3 and 5, the zones the plate passes, so the svg fill rule computes the plate's transmission directly
 
 ## readings
