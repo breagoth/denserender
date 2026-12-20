@@ -91,17 +91,20 @@ scene_dir/
 
 ## connected softspace stack
 
-- **leanonme** (lean 4.35.0 formal specification spine and cavity-confinement gate): `https://git.colony.technology/leanonme`
-- **softspace** (softspace & softerspace, ietf `draft-lmtlssss-softspace-04`, doi `10.5281/zenodo.25454057`): `https://git.colony.technology/softspace`
+- **leanonme** (lean 4.35.0 formal specification spine and cavity-confinement gate, `v1.1.0`, doi `10.5281/zenodo.25464635`): `https://git.colony.technology/leanonme`
+- **softspace** (softspace & softerspace, ietf `draft-lmtlssss-softspace-05`, doi `10.5281/zenodo.25464671`): `https://git.colony.technology/softspace`
+- **pulsar** (sovereign nested kinetic pod engine unifying hosted open-weight models and native innerface computation grounded in `aquarius 2.2.2` doi `10.5281/zenodo.25464866`, `v1.0.0`, doi `10.5281/zenodo.25465349`): `https://git.colony.technology/pulsar` · `https://github.com/aquariuslab/pulsar`
+- **pbit** (constant `237,600` b dyadic petabit manifold): `https://git.colony.technology/pbit`
+- **highwayman** (`draft-lmtlssss-highwayman-00`, `grp1` geometric round-point lateral line, doi `10.5281/zenodo.25464654`): `https://git.colony.technology/highwayman`
+- **liquidlight** (`draft-lmtlssss-liquidlight-01`, display-observer optical transport, doi `10.5281/zenodo.25464699`): `https://git.colony.technology/liquidlight`
+- **softshell** (outer language boundary membrane and `n3a = 0` shield, doi `10.5281/zenodo.25454108`): `https://git.colony.technology/softshell`
 - **denserender** (native softspace resolution-unbounded gpu render engine, apple metal + rust `wgpu` vulkan/metal/dx12): `https://git.colony.technology/denserender`
 - **particleaccelerator** (reversible gpu pass h cavity engines and `ssten-mct21` accelerators): `https://git.colony.technology/particleaccelerator`
-- **jolt** (native softspace open-weight runtime, pass h resident memory, and water-particle gui): `https://git.colony.technology/jolt`
 - **frac** (bare-metal native linux on softspace built on omarchy): `https://git.colony.technology/frac`
 - **minefield** (shared-state softspace soft-fork consensus ring and autonomous edge verifier): `https://git.colony.technology/minefield`
 - **speedrunpapi** (universal engine for exact native softspace programs): `https://git.colony.technology/speedrunpapi`
 - **httpc** (uniform `4,096`-byte conjugate state transfer): `https://git.colony.technology/httpc`
 - **pricklypair** (keyless physical checkpoint boundary authority over bip 360 `p2mr`): `https://git.colony.technology/pricklypair`
-- **aquarius / plato** (paper `2.2.0`, `290` lean `4.35.0` proofs across `22` modules, theorems `a0-a26`): `https://github.com/aquariuslab/plato`
 
 ## license
 
