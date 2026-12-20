@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""denserender — Universal Softspace GPU Render Engine CLI.
+"""denserender — resolution-unbounded softspace gpu render engine cli.
 
-Runs bijective lattice state verification, analytic 4K frame rendering, full film
-rendering, and procedural Softspace scene compilation across Apple Silicon Metal
-and cross-platform Rust/wgpu (Vulkan, Metal, DirectX 12).
+runs bijective lattice state verification, analytic arbitrary-resolution frame rendering, full film
+rendering, and procedural softspace scene compilation across apple silicon metal
+and cross-platform rust/wgpu (vulkan, metal, directx 12).
 """
 from __future__ import annotations
 

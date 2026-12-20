@@ -6,14 +6,19 @@
     "toolchain": "leanprover/lean4:v4.35.0",
     "root": "proofs/lean",
     "required_files": [
-      "reverse_uno.lean"
+      "reverse_uno.lean",
+      "jolt_spec.lean",
+      "cavity_core.lean"
     ],
     "required_theorems": [
       "capped_impl_violates_full_domain",
       "host_only_renderer_violates_faithfulness",
       "fallback_runtime_violates_strip_ablation",
       "involution_bijective",
-      "collapsing_distinguishable_states_violates_continuation"
+      "collapsing_distinguishable_states_violates_continuation",
+      "list_tail_undo_not_injective",
+      "overwrite_store_not_injective",
+      "decoupled_generation_breaks_confinement"
     ],
     "allowed_axioms": [
       "propext",
@@ -34,5 +39,6 @@
     "\\brender_software_optical_shards\\b",
     "force_fallback_adapter\\s*:\\s*true",
     "\\bforce(?:Js)?Fallback\\b"
-  ]
+  ],
+  "enforce_cavity_confinement": true
 }

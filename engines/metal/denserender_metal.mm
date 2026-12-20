@@ -322,7 +322,7 @@ kernel void materialize(const device Particle *parts [[buffer(0)]],
         }
     }
 
-    // camera-facing ribbon: half-width vector per point, whole trail capped at cap_px pixels of a 4K frame
+    // camera-facing ribbon: half-width vector per point, whole trail capped at cap_px reference angular width
     float3 side[11];
     float hw[11];
     float maxratio = 1.0f;
