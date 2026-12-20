@@ -2,6 +2,7 @@ mod gpu;
 
 use bytemuck::{cast_slice, from_bytes};
 use denserender_wgpu::bridge::BridgeServer;
+use denserender_wgpu::r6_kernels;
 use denserender_wgpu::state;
 use gpu::{FrameSlot, GpuCtx};
 use state::*;
@@ -185,6 +186,27 @@ fn run_gates(ctx: &GpuCtx, c: &Consts, parts: &[Particle]) -> i32 {
     let unc_bad = count_bad(&st_unc, &init);
     let movers = parts.iter().filter(|p| (p.meta & 3) != 2).count();
 
+    let r6_report = r6_kernels::verify_r6_kernels();
+    let mut phase_in = vec![0.0f64; 840 * 2];
+    let mut sample_pts = vec![0.0f64; 840];
+    let sample_masses = vec![1.0f64 / 840.0; 840];
+    for (i, p) in parts.iter().take(840).enumerate() {
+        let ph = p.p0 as f64 / MMOD as f64;
+        let sw = p.l0 as f64 / MMOD as f64;
+        phase_in[2 * i] = ph;
+        phase_in[2 * i + 1] = sw;
+        sample_pts[i] = ph;
+    }
+    let scene_dft = r6_kernels::good_thomas_dft_4axes([3, 5, 7, 8], &phase_in);
+    let scene_gain = r6_kernels::entropy_scale_gain(&sample_pts, &sample_masses, 1.0 / 64.0);
+    let r6_ok = r6_report.is_ok() && scene_dft.is_ok() && scene_gain.is_ok();
+    let (dft_err, dft_rmuls, ent_gain, var_gain) = match r6_report {
+        Ok(r) => (r.dft_max_err, r.dft_real_muls, r.entropy_scale_gain, r.nebulabrot_var_gain),
+        Err(_) => (1.0, 0, -1.0, 0.0),
+    };
+    let scene_dft_rmuls = scene_dft.map(|(_, m)| m).unwrap_or(0);
+    let scene_scale_gain = scene_gain.unwrap_or(-1.0);
+
     println!(
         "{{\"gate\": \"interior maps on the integer state\", \"device\": \"{}\", \"backend\": \"{}\", \"lattice_modulus\": {}, \"particles_with_phase_state\": {}, \"state_words\": {},\n \
          \"state_sha256_frame_0\": \"{}\",\n \
@@ -195,11 +217,14 @@ fn run_gates(ctx: &GpuCtx, c: &Consts, parts: &[Particle]) -> i32 {
          \"loop_mismatches_after_1800_frames\": {},\n \
          \"uncompute_residual_after_1800_reverse_steps\": {},\n \
          \"forward_steps\": 1800, \"forward_wall_ms\": {:.3}, \"reverse_steps\": 1800, \"reverse_wall_ms\": {:.3},\n \
+         \"r6_good_thomas_dft_max_err\": {:.3e}, \"r6_good_thomas_dft_rmuls\": {}, \"r6_scene_dft_rmuls\": {},\n \
+         \"r6_entropy_scale_gain\": {:.6}, \"r6_scene_scale_gain\": {:.6}, \"r6_var_gain\": {:.4}, \"r6_kernels_ok\": {},\n \
          \"erased_bits_in_interior\": 0}}",
         ctx.adapter_name, ctx.backend_name, MMOD, movers, init.len(),
-        s0, mid_sha, s900, comp_bad, closure_bad, loop_bad, unc_bad, gms, gback
+        s0, mid_sha, s900, comp_bad, closure_bad, loop_bad, unc_bad, gms, gback,
+        dft_err, dft_rmuls, scene_dft_rmuls, ent_gain, scene_scale_gain, var_gain, r6_ok
     );
-    if comp_bad == 0 && closure_bad == 0 && loop_bad == 0 && unc_bad == 0 { 0 } else { 1 }
+    if comp_bad == 0 && closure_bad == 0 && loop_bad == 0 && unc_bad == 0 && r6_ok { 0 } else { 1 }
 }
 
 fn run_frames(ctx: &GpuCtx, c: &Consts, rm: &RingModes, cams: &[Camera], a: &Args, compile_s: f64) -> i32 {

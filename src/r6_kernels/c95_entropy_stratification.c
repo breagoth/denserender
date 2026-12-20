@@ -54,6 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "r6_kernels.h"
 
 /* Volatile-bridged libm helpers for strict -O0 == -O3 bit-exact stdout parity */
 static double exact_log2(double v) {
@@ -116,10 +117,12 @@ static void fnv1a_f64(uint64_t *hash, double val) {
     fnv1a_u64(hash, bits);
 }
 
+#ifndef DENSERENDER_R6_LIBRARY
 static double elapsed_ms(struct timespec t0, struct timespec t1) {
     return (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
            (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
 }
+#endif
 
 /* =========================================================================
  * PART 1: Family 148 Exact 64-Bit Reduced-Rational Affine Walk & Collisions
@@ -988,6 +991,96 @@ static double dtn_frobenius_diff(
     return exact_sqrt(s);
 }
 
+double c95_entropy_stratification_scale_gain(const double *pts,
+                                             const double *masses,
+                                             uint32_t n,
+                                             double scale_s) {
+    if (!pts || !masses || n == 0u || !(scale_s > 0.0)) {
+        return -1.0;
+    }
+    double hs = grid_entropy_averaged(pts, masses, n, scale_s);
+    double h2s = grid_entropy_averaged(pts, masses, n, 2.0 * scale_s);
+    return hs - h2s;
+}
+
+int c95_entropy_stratification_verify(double *out_scale_gain, double *out_var_gain) {
+    uint64_t rng = 0x148365C95BEEF123ULL;
+    uint64_t hash = 0xCBF29CE484222325ULL;
+    uint32_t failures = 0;
+
+    RationalIFS cantor;
+    cantor.m = 2u;
+    cantor.r[0] = rat_make(1, 3); cantor.t[0] = rat_make(0, 1); cantor.p[0] = 0.5;
+    cantor.r[1] = rat_make(1, 3); cantor.t[1] = rat_make(2, 3); cantor.p[1] = 0.5;
+    double h_cantor[7];
+    uint32_t supp_cantor[7];
+    RationalAffineMap *maps = NULL;
+    uint32_t map_cnt = 0;
+    compute_walk_entropies_rational(&cantor, 6u, h_cantor, supp_cantor, &maps, &map_cnt);
+    double dim_cantor = (h_cantor[6] / 6.0) / ifs_lyapunov(&cantor);
+    double exact_dim = 1.0 / exact_log2(3.0);
+    if (supp_cantor[6] != 64u || exact_fabs(dim_cantor - exact_dim) > 1e-12) {
+        failures++;
+    }
+    if (ifs_symbol_entropy(&cantor) <= 0.0) {
+        failures++;
+    }
+    fnv1a_f64(&hash, dim_cantor);
+
+    double pts[64], masses[64];
+    for (uint32_t i = 0; i < map_cnt && i < 64u; ++i) {
+        pts[i] = rat_to_f64(maps[i].slope) * 0.5 + rat_to_f64(maps[i].offset);
+        masses[i] = maps[i].mass;
+    }
+    double scale_gain = c95_entropy_stratification_scale_gain(pts, masses, map_cnt, 1.0 / 32.0);
+    if (scale_gain < -1e-12 || scale_gain > 1.0 + 1e-12) {
+        failures++;
+    }
+    double tail_obs = target_observable(sample_tail_point(&cantor, 8u, &rng));
+    if (!(tail_obs >= 0.0)) {
+        failures++;
+    }
+    free(maps);
+
+    uint32_t golden_uniq = 0;
+    double golden_hrw = 0.0;
+    double golden_dim = compute_golden_bernoulli_dim(8u, &golden_uniq, &golden_hrw);
+    if (golden_uniq == 0u || !(golden_dim > 0.5 && golden_dim <= 1.0)) {
+        failures++;
+    }
+
+    double neb_u = 0.0, neb_p = 0.0;
+    double neb_gain = benchmark_nebulabrot_proposal(&rng, &neb_u, &neb_p);
+    if (!(neb_gain > 2.0)) {
+        failures++;
+    }
+
+    const double theta[6] = { 0.32, -0.24, 0.19, 0.42, -0.36, 0.29 };
+    CovariantEdge edges[64], gauged[64];
+    uint32_t ne = build_3d_covariant_lattice(theta, edges);
+    Cplx dtn0[PATCH_MODES][PATCH_MODES], dtn1[PATCH_MODES][PATCH_MODES];
+    if (!compute_single_patch_dtn(edges, ne, dtn0)) {
+        failures++;
+    }
+    Mat2C gn[LAT_N];
+    for (uint32_t v = 0; v < LAT_N; ++v) {
+        gn[v] = (node_patch_id(v) >= 0) ? mat2_id() : su2_exp(0.11 * (double)(v + 1u), -0.07, 0.09);
+    }
+    for (uint32_t e = 0; e < ne; ++e) {
+        gauged[e] = edges[e];
+        gauged[e].U_uv = mat2_mul(mat2_adj(gn[edges[e].u]), mat2_mul(edges[e].U_uv, gn[edges[e].v]));
+    }
+    if (!compute_single_patch_dtn(gauged, ne, dtn1) || dtn_frobenius_diff(dtn0, dtn1) > 1e-12) {
+        failures++;
+    }
+
+    if (out_scale_gain) *out_scale_gain = scale_gain;
+    if (out_var_gain) *out_var_gain = neb_gain;
+    (void)hash;
+    return failures == 0u ? 0 : 1;
+}
+
+#ifndef DENSERENDER_R6_LIBRARY
 int main(int argc, char **argv) {
     bool emit_telemetry = false;
     for (int i = 1; i < argc; i++) {
@@ -1436,3 +1529,4 @@ int main(int argc, char **argv) {
 
     return (failures == 0u && negative_controls_refused == 2u) ? 0 : 1;
 }
+#endif

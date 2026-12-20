@@ -68,6 +68,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "r6_kernels.h"
 
 #define PI_EXACT 3.141592653589793238462643383279502884
 
@@ -1016,6 +1017,118 @@ static void bigint_mul_fft(int n, const uint32_t *a, const uint32_t *b,
     free(fc);
 }
 
+static int gcd_int(int a, int b) {
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    while (b != 0) {
+        int t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+int c95_good_thomas_dft_4axes_f64(const int axes[4],
+                                  const double *in_re_im,
+                                  double *out_re_im,
+                                  uint64_t *out_real_muls) {
+    if (!axes || !in_re_im || !out_re_im) return -1;
+    int n = 1;
+    for (int i = 0; i < 4; ++i) {
+        if (axes[i] <= 0 || axes[i] > 32) return -2;
+        n *= axes[i];
+        for (int j = i + 1; j < 4; ++j) {
+            if (gcd_int(axes[i], axes[j]) != 1) return -3;
+        }
+    }
+    cpx_t *cin = (cpx_t *)malloc((size_t)n * sizeof(cpx_t));
+    cpx_t *cout = (cpx_t *)malloc((size_t)n * sizeof(cpx_t));
+    if (!cin || !cout) {
+        free(cin);
+        free(cout);
+        return -4;
+    }
+    for (int i = 0; i < n; ++i) {
+        cin[i] = cpx(in_re_im[2 * i], in_re_im[2 * i + 1]);
+    }
+    OpCount ops = { 0, 0 };
+    dft_good_thomas_4axes(axes, cin, cout, &ops);
+    for (int i = 0; i < n; ++i) {
+        out_re_im[2 * i] = cout[i].re;
+        out_re_im[2 * i + 1] = cout[i].im;
+    }
+    if (out_real_muls) *out_real_muls = ops.real_muls;
+    free(cin);
+    free(cout);
+    return 0;
+}
+
+int c95_good_thomas_dft_verify(double *out_max_err, uint64_t *out_real_muls) {
+    double l21_aux_err = 0.0, l21_exch_err = 0.0, ct_err = 0.0;
+    bool ok = verify_lemma21_and_C_tensor(&l21_aux_err, &l21_exch_err, &ct_err);
+    double nt_dft_err = 0.0, nt_cat_err = 0.0;
+    ok = ok && verify_lemma32_33_34_newton_toeplitz(&nt_dft_err, &nt_cat_err);
+
+    uint64_t rng = 0x130379ULL;
+    const int r840[4] = { 3, 5, 7, 8 };
+    const int n840 = 840;
+    cpx_t *x = (cpx_t *)malloc((size_t)n840 * sizeof(cpx_t));
+    cpx_t *y = (cpx_t *)malloc((size_t)n840 * sizeof(cpx_t));
+    cpx_t *ref = (cpx_t *)malloc((size_t)n840 * sizeof(cpx_t));
+    if (!x || !y || !ref) {
+        free(x);
+        free(y);
+        free(ref);
+        return -1;
+    }
+    for (int i = 0; i < n840; ++i) x[i] = cpx(det_unit(&rng), det_unit(&rng));
+    OpCount ops_gt = { 0, 0 };
+    dft_good_thomas_4axes(r840, x, y, &ops_gt);
+    dft_direct(n840, x, ref, +1);
+    double err_gt = max_vec_err(n840, y, ref);
+    free(x);
+    free(y);
+    free(ref);
+
+    /* cross-check split-radix vs radix-2 and bluestein prime n=17 + 64-limb exact mul */
+    cpx_t x64[64], yct[64], ysr[64];
+    for (int i = 0; i < 64; ++i) {
+        x64[i] = cpx(det_unit(&rng), det_unit(&rng));
+        yct[i] = x64[i];
+    }
+    OpCount ops_ct = { 0, 0 }, ops_sr = { 0, 0 };
+    fft_radix2_ct(64, yct, +1, &ops_ct);
+    fft_split_radix(64, x64, ysr, +1, &ops_sr);
+    double err_sr = max_vec_err(64, ysr, yct);
+
+    cpx_t xp[17], yp[17], refp[17];
+    for (int i = 0; i < 17; ++i) xp[i] = cpx(det_unit(&rng), det_unit(&rng));
+    dft_bluestein(17, xp, yp, NULL);
+    dft_direct(17, xp, refp, +1);
+    double err_b = max_vec_err(17, yp, refp);
+
+    uint32_t a64[64], b64[64], p_sb[128], p_kar[128], p_fft[128];
+    for (int i = 0; i < 64; ++i) {
+        a64[i] = (uint32_t)(splitmix64(&rng) & LIMB_MASK);
+        b64[i] = (uint32_t)(splitmix64(&rng) & LIMB_MASK);
+    }
+    bigint_mul_schoolbook(64, a64, b64, p_sb, NULL);
+    bigint_mul_karatsuba(64, a64, b64, p_kar, NULL);
+    bigint_mul_fft(64, a64, b64, p_fft, NULL, NULL, false);
+    bool mul_ok = (memcmp(p_sb, p_kar, sizeof(p_sb)) == 0) &&
+                  (memcmp(p_sb, p_fft, sizeof(p_sb)) == 0);
+
+    double max_err = err_gt;
+    if (nt_dft_err > max_err) max_err = nt_dft_err;
+    if (err_sr > max_err) max_err = err_sr;
+    if (err_b > max_err) max_err = err_b;
+    if (out_max_err) *out_max_err = max_err;
+    if (out_real_muls) *out_real_muls = ops_gt.real_muls;
+
+    return (ok && mul_ok && max_err < 1e-12) ? 0 : 1;
+}
+
+#ifndef DENSERENDER_R6_LIBRARY
 int main(int argc, char **argv) {
     bool telemetry = false;
     for (int i = 1; i < argc; ++i) {
@@ -1242,3 +1355,4 @@ int main(int argc, char **argv) {
     printf("STATUS=%s\n", all_ok ? "PASS" : "FAIL");
     return all_ok ? 0 : 1;
 }
+#endif

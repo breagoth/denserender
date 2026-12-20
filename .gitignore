@@ -5,6 +5,7 @@ engines/metal/denserender_metal
 engines/wgpu/target/
 tools/energy
 out/
+build/
 *.mp4
 *.mov
 *.png

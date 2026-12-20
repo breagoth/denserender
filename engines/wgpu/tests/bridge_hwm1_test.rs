@@ -13,6 +13,7 @@ use denserender_wgpu::hwm1_oracle::{
     OpticsHwm1VerifyOptions, VerifyStatus, DAAT20_BYTES, DEFAULT_K0, DEFAULT_K1,
     DEFAULT_OPTICS_COMMIT_KEY, DEFAULT_OPTICS_HOP_KEY, HWM1_ORACLE160_BYTES,
 };
+use denserender_wgpu::r6_kernels;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
@@ -481,10 +482,19 @@ fn test_live_loopback_bridge_4k_capabilities_render_and_negative_controls() {
 }
 
 #[test]
-fn test_software_optical_fallback_and_zero_hot_disk_io() {
-    let mut engine = BridgeOpticalEngine::software_fallback();
-    assert!(!engine.is_hardware_wgpu());
-    assert_eq!(engine.backend_name(), "wgpu");
+fn test_hardware_wgpu_optics_r6_kernels_and_zero_hot_disk_io() {
+    let report = r6_kernels::verify_r6_kernels().expect("c11 r6 kernels must verify");
+    assert!(report.dft_max_err < 1e-12);
+    assert!(report.dft_real_muls > 0);
+    assert!(report.entropy_scale_gain >= 0.0 && report.entropy_scale_gain <= 1.0);
+    assert!(report.nebulabrot_var_gain > 2.0);
+
+    let mut engine = BridgeOpticalEngine::auto_detect().expect("hardware wgpu adapter required");
+    assert!(engine.is_hardware_wgpu());
+    assert!(matches!(
+        engine.backend_name(),
+        "wgpu" | "vulkan" | "metal" | "dx12"
+    ));
 
     // Read per-thread Linux /proc/thread-self/io write_bytes & syscw before & after a
     // multi-frame 4K render loop (isolated from parallel test threads initializing Vulkan).
@@ -516,13 +526,14 @@ fn test_software_optical_fallback_and_zero_hot_disk_io() {
     req.uniforms[5] = 0.54;
 
     let before_io = read_thread_io();
-    let r1 = engine.render_and_seal(&req).expect("4K software render #1");
+    let r1 = engine.render_and_seal(&req).expect("4K hardware render #1");
     req.frame_tick = 2;
     req.mode = 2;
-    let r2 = engine.render_and_seal(&req).expect("4K software render #2");
+    let r2 = engine.render_and_seal(&req).expect("4K hardware render #2");
     req.frame_tick = 3;
     req.mode = 3;
-    let r3 = engine.render_and_seal(&req).expect("4K software render #3 (Mode 3)");
+    let r3 = engine.render_and_seal(&req).expect("4K hardware render #3 (Mode 3)");
+    assert!(engine.last_r6_entropy_gain() >= 0.0 && engine.last_r6_entropy_gain() <= 1.0);
     let after_io = read_thread_io();
 
     if let (Some((b_wb, b_sc)), Some((a_wb, a_sc))) = (before_io, after_io) {
@@ -574,26 +585,26 @@ fn test_software_optical_fallback_and_zero_hot_disk_io() {
     );
     assert!(v3.ok);
     eprintln!(
-        "[denserender-4k-mode3-sw] render_ms={:.3} sha256={}",
+        "[denserender-4k-mode3-hw] render_ms={:.3} sha256={}",
         r3.render_ms, r3.frame_sha256
     );
 
-    // Also verify software fallback server end-to-end over loopback
-    let sw_server =
-        BridgeServer::bind_with_engine("127.0.0.1:0", BridgeOpticalEngine::software_fallback())
-            .expect("bind software fallback bridge");
-    let sw_addr = sw_server.local_addr();
-    let sw_handle = sw_server.spawn();
+    // Also verify hardware bridge server end-to-end over loopback
+    let hw_server =
+        BridgeServer::bind_with_engine("127.0.0.1:0", BridgeOpticalEngine::auto_detect().expect("hardware gpu"))
+            .expect("bind hardware bridge");
+    let hw_addr = hw_server.local_addr();
+    let hw_handle = hw_server.spawn();
     let req_cap = format!(
         "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-        sw_addr.port()
+        hw_addr.port()
     );
-    let (st, _, body) = send_raw_http(sw_addr, &req_cap);
+    let (st, _, body) = send_raw_http(hw_addr, &req_cap);
     assert_eq!(st, 200);
     let caps: BridgeCapabilities = serde_json::from_str(&body).unwrap();
     assert!(caps.supports4k);
     assert!(caps.hwm1_oracle);
-    sw_handle.stop();
+    hw_handle.stop();
 }
 
 #[test]
@@ -652,11 +663,10 @@ fn test_cli_bridge_listen_flag_and_non_loopback_refusal() {
 
 #[test]
 fn test_negative_control_http_header_smuggling_bounds_and_frame_tick_range() {
-    let sw_server =
-        BridgeServer::bind_with_engine("127.0.0.1:0", BridgeOpticalEngine::software_fallback())
-            .expect("bind software fallback bridge");
-    let addr = sw_server.local_addr();
-    let handle = sw_server.spawn();
+    let hw_server =
+        BridgeServer::bind("127.0.0.1:0").expect("bind hardware loopback bridge");
+    let addr = hw_server.local_addr();
+    let handle = hw_server.spawn();
 
     // 1. Missing Host header refused fail-closed (403)
     let (st_no_host, _, body_no_host) = send_raw_http(addr, "GET /v1/capabilities HTTP/1.1\r\n\r\n");

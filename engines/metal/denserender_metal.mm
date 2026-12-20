@@ -27,6 +27,7 @@
 #include <vector>
 #include <algorithm>
 #include <mach/mach_time.h>
+#include "r6_kernels.h"
 
 // ------------------------------------------------------------------ lattice and layout
 static const uint32_t UNITS = 22500;            // time units in one flow period (30 s)
@@ -1546,15 +1547,41 @@ int main(int argc, const char **argv) {
             size_t uncBad = mismatches(init);
             size_t movers = 0;
             for (int i = 0; i < c.nTotal; ++i) movers += ((parts[i].meta & 3u) != 2u);
+            double r6DftErr = 0.0;
+            uint64_t r6DftRmuls = 0;
+            int r6DftRc = c95_good_thomas_dft_verify(&r6DftErr, &r6DftRmuls);
+            double r6ScaleGain = 0.0, r6VarGain = 0.0;
+            int r6EntRc = c95_entropy_stratification_verify(&r6ScaleGain, &r6VarGain);
+
+            const int axes840[4] = {3, 5, 7, 8};
+            std::vector<double> phaseIn(840 * 2, 0.0), phaseOut(840 * 2, 0.0);
+            std::vector<double> samplePts(840, 0.0), sampleMass(840, 1.0 / 840.0);
+            for (size_t i = 0; i < 840 && i < (size_t)c.nTotal; ++i) {
+                double ph = (double)parts[i].p0 / (double)MMOD;
+                double sw = (double)parts[i].l0 / (double)MMOD;
+                phaseIn[2 * i] = ph;
+                phaseIn[2 * i + 1] = sw;
+                samplePts[i] = ph;
+            }
+            uint64_t sceneDftRmuls = 0;
+            int sceneDftRc = c95_good_thomas_dft_4axes_f64(axes840, phaseIn.data(), phaseOut.data(), &sceneDftRmuls);
+            double sceneScaleGain = c95_entropy_stratification_scale_gain(samplePts.data(), sampleMass.data(), 840u, 1.0 / 64.0);
+            bool r6Ok = (r6DftRc == 0) && (r6EntRc == 0) && (sceneDftRc == 0) &&
+                        (sceneScaleGain >= -1e-12) && (sceneScaleGain <= 1.0 + 1e-12);
+
             printf("{\"gate\": \"interior maps on the integer state\", \"device\": \"%s\", \"lattice_modulus\": %u, \"particles_with_phase_state\": %zu, \"state_words\": %zu,\n"
                    " \"state_sha256_frame_0\": \"%s\",\n \"state_sha256_frame_450\": \"%s\",\n \"state_sha256_frame_900\": \"%s\",\n"
                    " \"composition_mismatches_at_frames_1_37_450_899_900\": %zu,\n \"closure_mismatches_after_900_frames\": %zu,\n"
                    " \"loop_mismatches_after_1800_frames\": %zu,\n \"uncompute_residual_after_1800_reverse_steps\": %zu,\n"
                    " \"forward_steps\": 1800, \"forward_gpu_ms\": %.3f, \"reverse_steps\": 1800, \"reverse_gpu_ms\": %.3f,\n"
+                   " \"r6_good_thomas_dft_max_err\": %.3e, \"r6_good_thomas_dft_rmuls\": %llu, \"r6_scene_dft_rmuls\": %llu,\n"
+                   " \"r6_entropy_scale_gain\": %.6f, \"r6_scene_scale_gain\": %.6f, \"r6_var_gain\": %.4f, \"r6_kernels_ok\": %s,\n"
                    " \"erased_bits_in_interior\": 0}\n",
                    device.name.UTF8String, MMOD, movers, init.size(), s0.c_str(), midSha.c_str(), s900.c_str(),
-                   compBad, closureBad, loopBad, uncBad, gms, gback);
-            return (compBad || closureBad || loopBad || uncBad) ? 1 : 0;
+                   compBad, closureBad, loopBad, uncBad, gms, gback,
+                   r6DftErr, (unsigned long long)r6DftRmuls, (unsigned long long)sceneDftRmuls,
+                   r6ScaleGain, sceneScaleGain, r6VarGain, r6Ok ? "true" : "false");
+            return (compBad || closureBad || loopBad || uncBad || !r6Ok) ? 1 : 0;
         }
 
         // ---------------------------------------------------------- render pipelines

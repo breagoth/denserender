@@ -1,0 +1,38 @@
+{
+  "schema": "colony.architecture_lock.v1",
+  "repo": "colonytech/denserender",
+  "lean_spec": {
+    "require_lean_first": true,
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "root": "proofs/lean",
+    "required_files": [
+      "reverse_uno.lean"
+    ],
+    "required_theorems": [
+      "capped_impl_violates_full_domain",
+      "host_only_renderer_violates_faithfulness",
+      "fallback_runtime_violates_strip_ablation",
+      "involution_bijective",
+      "collapsing_distinguishable_states_violates_continuation"
+    ],
+    "allowed_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ]
+  },
+  "min_zero_import_wasm": 0,
+  "mandatory_native_symbols": [
+    "c95_good_thomas_dft_4axes_f64",
+    "c95_good_thomas_dft_verify",
+    "c95_entropy_stratification_scale_gain",
+    "c95_entropy_stratification_verify"
+  ],
+  "forbidden_patterns": [
+    "\\bSoftwareFallback\\b",
+    "\\bsoftware_fallback\\b",
+    "\\brender_software_optical_shards\\b",
+    "force_fallback_adapter\\s*:\\s*true",
+    "\\bforce(?:Js)?Fallback\\b"
+  ]
+}

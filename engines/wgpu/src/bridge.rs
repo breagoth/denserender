@@ -7,10 +7,9 @@
 //! - Strict fail-closed loopback bind: refuses any address other than `127.0.0.1` or `::1`.
 //! - Strict fail-closed HTTP `Host` and `Origin` check: refuses any non-loopback value with HTTP `403`.
 //! - Bare-metal optical kernel (zero per-pixel Pass-H / `INV-015` M1 encoding inside the shader).
-//! - Persistent pre-allocated VRAM buffers when a `wgpu` adapter is present (`0` per-frame
+//! - Persistent pre-allocated VRAM buffers on the hardware `wgpu` adapter (`0` per-frame
 //!   buffer allocations, `0 B` full-frame RGBA D2H readback — reads back only `64 B` 16-shard digest).
-//! - Deterministic pure-Rust bare-metal software optical kernel fallback when headless CI lacks
-//!   a Vulkan/Metal/DX12 adapter (`0 B` hot disk I/O).
+//! - Fail-closed hardware GPU execution only (no software or fallback adapter path).
 //! - Coarse frame-boundary `160 B` `HWM1-ORACLE` sealing & self-verification matching
 //!   `webgpuOpticsCavity.ts`.
 
@@ -19,6 +18,7 @@ use crate::hwm1_oracle::{
     OpticsHwm1SealInput, OpticsHwm1VerifyOptions, DEFAULT_OPTICS_COMMIT_KEY,
     DEFAULT_OPTICS_HOP_KEY, OPTICS_SHARD_COUNT, SS_SEAL_224_BYTES,
 };
+use crate::r6_kernels;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -40,6 +40,8 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 pub enum BridgeError {
     NonLoopbackBind(String),
     InvalidBindAddress(String),
+    HardwareGpuUnavailable(String),
+    R6KernelFailed(String),
     Io(String),
 }
 
@@ -48,6 +50,10 @@ impl fmt::Display for BridgeError {
         match self {
             BridgeError::NonLoopbackBind(msg) => write!(f, "non_loopback_bind_refused: {}", msg),
             BridgeError::InvalidBindAddress(msg) => write!(f, "invalid_bind_address: {}", msg),
+            BridgeError::HardwareGpuUnavailable(msg) => {
+                write!(f, "hardware_gpu_unavailable: {}", msg)
+            }
+            BridgeError::R6KernelFailed(msg) => write!(f, "r6_kernel_failed: {}", msg),
             BridgeError::Io(msg) => write!(f, "bridge_io_error: {}", msg),
         }
     }
@@ -260,7 +266,7 @@ impl RenderRequest {
 }
 
 // ============================================================================
-// Bare-Metal Persistent VRAM wgpu Optical Compute Kernel & Software Fallback
+// Bare-Metal Persistent VRAM wgpu Optical Compute Kernel (Hardware GPU Only)
 // ============================================================================
 
 #[repr(C)]
@@ -274,7 +280,6 @@ struct BridgeUniformBlock {
 /// Bare-metal WGSL optical compute shader:
 /// - Zero per-pixel Pass-H / INV-015 M1 encoding inside the optical shader
 /// - Persistent VRAM 64 B 16-shard digest accumulator (0 B full-frame RGBA D2H readback)
-/// - Matches the pure-Rust software optical fallback bit-for-bit on `mix_pixel_digest`
 const OPTICS_BRIDGE_WGSL: &str = r#"
 struct Params {
     dims: vec4<u32>,
@@ -481,14 +486,7 @@ impl PersistentWgpuPipeline {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
-        }))
-        .or_else(|| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            }))
-        })?;
+        }))?;
 
         let info = adapter.get_info();
         let backend_str = match info.backend {
@@ -655,214 +653,6 @@ impl PersistentWgpuPipeline {
     }
 }
 
-#[inline]
-fn mix_pixel_digest(x: u32, y: u32, packed: u32) -> u32 {
-    let mut h = x
-        .wrapping_mul(0x9e37_79b1)
-        ^ y.wrapping_mul(0x85eb_ca77)
-        ^ packed;
-    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
-    h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
-    h ^ (h >> 16)
-}
-
-#[inline]
-fn sat01(x: f32) -> f32 {
-    x.clamp(0.0, 1.0)
-}
-
-#[inline]
-fn exp_minus(x: f32) -> f32 {
-    let u = x.max(0.0);
-    1.0 / (1.0 + u * (1.0 + u * (0.5 + u * (0.16666667 + u * 0.04166667))))
-}
-
-#[inline]
-fn ss_sin_turns(turns: f32) -> f32 {
-    let x = turns - (turns + 0.5).floor();
-    let y = 16.0 * x * (0.5 - x.abs());
-    y * (0.775 + 0.225 * y.abs())
-}
-
-#[inline]
-fn ss_sin(rad: f32) -> f32 {
-    ss_sin_turns(rad * 0.15915494)
-}
-
-#[inline]
-fn ss_cos(rad: f32) -> f32 {
-    ss_sin_turns(rad * 0.15915494 + 0.25)
-}
-
-#[derive(Copy, Clone)]
-struct Mode3PhyllotaxisSurfel {
-    sx: f32,
-    sy: f32,
-    a00: f32,
-    a01: f32,
-    a11: f32,
-    alpha_base: f32,
-    sr: f32,
-    sg: f32,
-    sb: f32,
-}
-
-fn precompute_mode3_phyllotaxis_surfels(phase: f32, yaw: f32) -> [Mode3PhyllotaxisSurfel; 89] {
-    const C_PHY: f32 = 0.09752013; // 0.92 / sqrt(89.0)
-    let base_ang = phase * 0.35 + yaw * 0.25;
-    let mut out = [Mode3PhyllotaxisSurfel {
-        sx: 0.0,
-        sy: 0.0,
-        a00: 1.0,
-        a01: 0.0,
-        a11: 1.0,
-        alpha_base: 0.0,
-        sr: 0.0,
-        sg: 0.0,
-        sb: 0.0,
-    }; 89];
-    for (k, slot) in out.iter_mut().enumerate() {
-        let kf = k as f32;
-        let rk = C_PHY * (kf + 0.5).sqrt();
-        let th = kf * 2.3999632 + base_ang;
-        let ct = ss_cos(th);
-        let st = ss_sin(th);
-        let rn = (rk / 0.92).min(1.0);
-        let rn2 = rn * rn;
-        let whorl_gain = 1.0 + 0.4 * rn2;
-        let st_s = 0.044 * whorl_gain;
-        let sb_s = 0.019;
-        let vt = st_s * st_s;
-        let vb = sb_s * sb_s;
-        let c00 = ct * ct * vt + st * st * vb + 0.00035;
-        let c01 = ct * st * (vt - vb);
-        let c11 = st * st * vt + ct * ct * vb + 0.00035;
-        let det = c00 * c11 - c01 * c01;
-        let inv_det = 1.0 / det.max(1e-9);
-        *slot = Mode3PhyllotaxisSurfel {
-            sx: rk * ct,
-            sy: rk * st,
-            a00: c11 * inv_det,
-            a01: -c01 * inv_det,
-            a11: c00 * inv_det,
-            alpha_base: 0.88 - 0.14 * rn2,
-            sr: 0.92 * (1.0 - rn2) + 0.26 * rn2,
-            sg: 0.68 * (1.0 - rn2) + 0.84 * rn2,
-            sb: 0.18 * (1.0 - rn2) + 0.96 * rn2,
-        };
-    }
-    out
-}
-
-/// Deterministic pure-Rust bare-metal software optical kernel fallback (zero heap allocations,
-/// zero per-pixel Pass-H / INV-015 M1, zero hot disk I/O). Matches the WGSL compute kernel.
-pub fn render_software_optical_shards(req: &ValidatedRenderRequest) -> [u32; OPTICS_SHARD_COUNT] {
-    const FIB_OFFSETS: [i32; 13] = [-13, -8, -5, -3, -2, -1, 0, 1, 2, 3, 5, 8, 13];
-    const C_PHY: f32 = 0.09752013;
-    let w = req.width;
-    let h = req.height;
-    let fw = w as f32;
-    let fh = h as f32;
-    let inv_rad = 1.0f32 / (0.5f32 * fw.min(fh)).max(1.0f32);
-    let half_w = 0.5f32 * fw;
-    let half_h = 0.5f32 * fh;
-    let tick_lo = req.frame_tick as u32;
-    let phase = req.uniforms[3]
-        + ((tick_lo & 1023) as f32) * 0.015625
-        + ((req.scene_gen & 255) as f32) * 0.0625;
-    let phase_fract = phase - phase.floor();
-    let yaw = req.uniforms[4];
-    let pitch = req.uniforms[5];
-    let yaw_k = 0.65 + 0.1 * yaw;
-    let pitch_k = 0.55 + 0.1 * pitch;
-    let phase_bias = 0.25 * phase_fract;
-    let mode = req.mode;
-    let fmt_code = req.format_code;
-    let tilt = 1.0 + 0.14 * pitch.clamp(-1.0, 1.0);
-    let mode3_surfels = if mode == 3 {
-        Some(precompute_mode3_phyllotaxis_surfels(phase, yaw))
-    } else {
-        None
-    };
-
-    let mut shards = [0u32; OPTICS_SHARD_COUNT];
-    for py in 0..h {
-        let wg_origin_y = py & !7u32;
-        let shard = ((wg_origin_y * 16) / h).min(15) as usize;
-        let cy = (py as f32 + 0.5 - half_h) * inv_rad;
-        let cy2 = cy * cy;
-        let uy = cy * tilt;
-        let uy2 = uy * uy;
-        let cy_term = cy * pitch_k - phase_bias;
-        let mut row_acc = 0u32;
-        for px in 0..w {
-            let cx = (px as f32 + 0.5 - half_w) * inv_rad;
-            let r2 = cx * cx + cy2;
-            let packed = if r2 >= 1.0 {
-                0xff00_0000u32
-            } else {
-                let ap = sat01(1.0 - r2);
-                let (r, g, b) = if let Some(ref surfels) = mode3_surfels {
-                    let rc = (cx * cx + uy2).sqrt() / C_PHY;
-                    let k0 = ((rc * rc).floor() as i32).clamp(0, 88);
-                    let mut ar = 0.02f32;
-                    let mut ag = 0.03f32;
-                    let mut ab = 0.05f32;
-                    for &off in &FIB_OFFSETS {
-                        let k = k0 + off;
-                        if !(0..89).contains(&k) {
-                            continue;
-                        }
-                        let s = &surfels[k as usize];
-                        let dx = cx - s.sx;
-                        let dy = uy - s.sy;
-                        let qf = s.a00 * dx * dx + 2.0 * s.a01 * dx * dy + s.a11 * dy * dy;
-                        if qf > 7.2 {
-                            continue;
-                        }
-                        let alpha = s.alpha_base * exp_minus(0.5 * qf);
-                        if alpha < 0.004 {
-                            continue;
-                        }
-                        let oma = 1.0 - alpha;
-                        ar = s.sr * alpha + ar * oma;
-                        ag = s.sg * alpha + ag * oma;
-                        ab = s.sb * alpha + ab * oma;
-                    }
-                    (sat01(ar * ap), sat01(ag * ap), sat01(ab * ap))
-                } else {
-                    let ring = sat01(1.0 - (r2 - 0.42).abs() * 3.5);
-                    let wave = 0.5 + 0.5 * (cx * yaw_k - cy_term);
-                    let mut r = sat01((0.18 + 0.62 * ring + 0.18 * wave) * ap);
-                    let mut g = sat01((0.24 + 0.48 * wave + 0.22 * ring) * ap);
-                    let mut b = sat01((0.36 + 0.52 * ap * (1.0 - 0.35 * r2)) * ap);
-                    if mode == 1 {
-                        let t = r;
-                        r = sat01(0.5 * t + 0.5 * g);
-                        g = sat01(0.4 * b + 0.6 * ring * ap);
-                    } else if mode == 2 {
-                        let t = b;
-                        b = sat01(0.35 * r + 0.65 * t);
-                        r = sat01(0.75 * ring * ap + 0.25 * wave * ap);
-                    }
-                    (r, g, b)
-                };
-                let r8 = (r * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u32;
-                let g8 = (g * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u32;
-                let b8 = (b * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u32;
-                if fmt_code == 1 {
-                    0xff00_0000u32 | (r8 << 16) | (g8 << 8) | b8
-                } else {
-                    0xff00_0000u32 | (b8 << 16) | (g8 << 8) | r8
-                }
-            };
-            row_acc = row_acc.wrapping_add(mix_pixel_digest(px, py, packed));
-        }
-        shards[shard] = shards[shard].wrapping_add(row_acc);
-    }
-    shards
-}
-
 fn compute_frame_sha256_hex(
     req: &ValidatedRenderRequest,
     shards: &[u32; OPTICS_SHARD_COUNT],
@@ -882,68 +672,63 @@ fn compute_frame_sha256_hex(
     hex_encode(&sha256(&blob))
 }
 
-enum OpticalBackend {
-    Wgpu(PersistentWgpuPipeline),
-    SoftwareFallback,
-}
-
 pub struct BridgeOpticalEngine {
-    backend: OpticalBackend,
+    pipeline: PersistentWgpuPipeline,
     prev_pulse_hash128: [u8; 16],
     prev_shard_digests: [u32; OPTICS_SHARD_COUNT],
     frames_sealed: u64,
     hop_key: [u8; 16],
     commit_key: [u8; 16],
+    last_r6_entropy_gain: f64,
 }
 
 impl BridgeOpticalEngine {
-    pub fn auto_detect() -> Self {
-        let backend = match PersistentWgpuPipeline::try_init() {
-            Some(pipe) => OpticalBackend::Wgpu(pipe),
-            None => OpticalBackend::SoftwareFallback,
-        };
-        Self::from_backend(backend)
-    }
-
-    pub fn software_fallback() -> Self {
-        Self::from_backend(OpticalBackend::SoftwareFallback)
-    }
-
-    fn from_backend(backend: OpticalBackend) -> Self {
-        Self {
-            backend,
+    pub fn auto_detect() -> Result<Self, BridgeError> {
+        let report = r6_kernels::verify_r6_kernels()
+            .map_err(|e| BridgeError::R6KernelFailed(e.to_string()))?;
+        let pipeline = PersistentWgpuPipeline::try_init().ok_or_else(|| {
+            BridgeError::HardwareGpuUnavailable(
+                "no hardware vulkan/metal/dx12 wgpu adapter available".to_string(),
+            )
+        })?;
+        Ok(Self {
+            pipeline,
             prev_pulse_hash128: [0u8; 16],
             prev_shard_digests: [0u32; OPTICS_SHARD_COUNT],
             frames_sealed: 0,
             hop_key: DEFAULT_OPTICS_HOP_KEY,
             commit_key: DEFAULT_OPTICS_COMMIT_KEY,
-        }
+            last_r6_entropy_gain: report.entropy_scale_gain,
+        })
     }
 
     pub fn backend_name(&self) -> &str {
-        match &self.backend {
-            OpticalBackend::Wgpu(p) => &p.backend_str,
-            OpticalBackend::SoftwareFallback => "wgpu",
-        }
+        &self.pipeline.backend_str
     }
 
     pub fn adapter_name(&self) -> &str {
-        match &self.backend {
-            OpticalBackend::Wgpu(p) => &p.adapter_name,
-            OpticalBackend::SoftwareFallback => "denserender-software-optics-fallback",
-        }
+        &self.pipeline.adapter_name
     }
 
     pub fn is_hardware_wgpu(&self) -> bool {
-        matches!(self.backend, OpticalBackend::Wgpu(_))
+        true
+    }
+
+    pub fn last_r6_entropy_gain(&self) -> f64 {
+        self.last_r6_entropy_gain
     }
 
     pub fn render_and_seal(&mut self, req: &ValidatedRenderRequest) -> Result<RenderResponse, &'static str> {
         let t0 = Instant::now();
-        let shard_digests = match &self.backend {
-            OpticalBackend::Wgpu(pipe) => pipe.render_shards(req)?,
-            OpticalBackend::SoftwareFallback => render_software_optical_shards(req),
-        };
+        let shard_digests = self.pipeline.render_shards(req)?;
+
+        let mut shard_pts = [0.0f64; OPTICS_SHARD_COUNT];
+        let shard_masses = [1.0f64 / OPTICS_SHARD_COUNT as f64; OPTICS_SHARD_COUNT];
+        for (i, &w) in shard_digests.iter().enumerate() {
+            shard_pts[i] = (w as f64) / ((u32::MAX as f64) + 1.0);
+        }
+        self.last_r6_entropy_gain =
+            r6_kernels::entropy_scale_gain(&shard_pts, &shard_masses, 1.0 / 16.0)?;
 
         let mut dirty_shard_mask = 0u32;
         for (i, &cur) in shard_digests.iter().enumerate() {
@@ -1064,7 +849,8 @@ impl BridgeServer {
     pub fn bind(bind_addr: &str) -> Result<Self, BridgeError> {
         // Validate loopback bind address fail-closed BEFORE initializing GPU or sockets.
         let _ = parse_loopback_bind_addr(bind_addr)?;
-        Self::bind_with_engine(bind_addr, BridgeOpticalEngine::auto_detect())
+        let engine = BridgeOpticalEngine::auto_detect()?;
+        Self::bind_with_engine(bind_addr, engine)
     }
 
     pub fn bind_with_engine(
