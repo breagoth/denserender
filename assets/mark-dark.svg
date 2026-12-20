@@ -1,12 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
-  <rect x="6" y="6" width="108" height="108" stroke="#F4F4F0" stroke-width="2"/>
-  <circle cx="60" cy="60" r="38" stroke="#F4F4F0" stroke-width="1.5"/>
-  <circle cx="60" cy="60" r="24" stroke="#F4F4F0" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <circle cx="60" cy="60" r="10" stroke="#F4F4F0" stroke-width="2"/>
-  <line x1="60" y1="12" x2="60" y2="108" stroke="#F4F4F0" stroke-width="1"/>
-  <line x1="12" y1="60" x2="108" y2="60" stroke="#F4F4F0" stroke-width="1"/>
-  <circle cx="60" cy="22" r="2.5" fill="#F4F4F0"/>
-  <circle cx="98" cy="60" r="2.5" fill="#F4F4F0"/>
-  <circle cx="60" cy="98" r="2.5" fill="#F4F4F0"/>
-  <circle cx="22" cy="60" r="2.5" fill="#F4F4F0"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="512" height="512" viewBox="0 0 512 512"><title>denserender</title><desc>the first five zones of the binary fresnel zone plate t(r) = sign cos(pi r^2 / r_1^2): zone boundary n sits at r_n = r_1 sqrt(n), so every zone holds the same area. evenodd parity over the five circles fills zones 1, 3 and 5, the zones the plate passes, so the fill rule is the plate's own transmission. the pitch narrows as 1/sqrt(n) through every n, a chirp an analytic renderer draws whole at any size. ink width 377, r_1 = 84.3.</desc><g inkscape:groupmode="layer" inkscape:label="geometry" id="geometry"><path id="mark" fill="#ffffff" fill-rule="evenodd" d="m171.7 256a84.3 84.3 0 1 0 168.6 0a84.3 84.3 0 1 0 -168.6 0zm-34.918 0a119.218 119.218 0 1 0 238.436 0a119.218 119.218 0 1 0 -238.436 0zm-26.793 0a146.011 146.011 0 1 0 292.022 0a146.011 146.011 0 1 0 -292.022 0zm-22.589 0a168.6 168.6 0 1 0 337.2 0a168.6 168.6 0 1 0 -337.2 0zm-19.9 0a188.5 188.5 0 1 0 377 0a188.5 188.5 0 1 0 -377 0z"/></g></svg>
