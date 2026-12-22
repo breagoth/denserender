@@ -10,7 +10,7 @@
 
 `denserender` holds every particle and trajectory coordinate directly on a bijective integer phase lattice (`z_m x z_m`, `m = 22,500 x 2^16 = 1,474,560,000 = 2^18 * 3^2 * 5^4`), evolves state through exact zero-erasure modular additions with `o(1)` algebraic frame composition, and evaluates closed-form ribbon coverage, open-shutter motion convolution, analytic glass shells, optical depth-of-field layering, bloom, and film response in a single gpu boundary pass at arbitrary output dimensions (`--size WxH`).
 
-the package ships both native gpu backends, a declarative scene pack compiler (`src/scene_builder.py`), a unified cli (`bin/denserender`), and a verified `5.16 mb` reference scene pack (`scenes/aquarius-loop/`) that expands deterministically into `59.7 gb` of uncompressed `3840x2160` video per cut (`11,577x` expansion), and renders directly at arbitrary higher resolutions such as `7680x4320` on apple m6 metal (`183.7 ms` gpu).
+the five files in [aquarius-loop](scenes/aquarius-loop/) total **5,258,005 bytes**. the pack includes both camera paths. one cut draws 1,800 frames at 3840 × 2160. at four bytes per pixel, that gives 59,719,680,000 bytes of raw video, **11,358×** the size of the pack. on apple m6, metal rendered a 7680 × 4320 frame in 183.7 ms of gpu time.
 
 ## backends & platform support
 
@@ -75,7 +75,9 @@ all measurements below correspond to the `1,800`-frame `60 s` reference cut (`13
 | **4-gpu fleet (`2x l4 + 2x t4`, `wgpu` + nvenc + join)** | **`7.2 s`** (`250.1 fps`) | **`7.1 s`** (`252.8 fps`) | `0.38-0.41 wh` 4-gpu sum | **`845x-859x` faster** (`538x-565x` less energy) |
 | **reference baseline (unreal engine 5.8.4, same 4 gpus)** | `1 h 43 min` steady (`5 h 20 min` wall) | `1 h 40 min` steady (`3 h 22 min` wall) | `213-219 wh` gpus alone | `1x` baseline |
 
-cross-backend verification across apple metal, nvidia l4, and tesla t4 confirms identical `z_m x z_m` state sha-256 digests (`0` mismatches across `267,882` state words, `0` uncompute residual after `1,800` reverse steps) and `0.99993+` linear-luminance parity between metal and vulkan `wgpu` outputs (`receipts/DENSERENDER-E2E-RECEIPT.json`).
+the fleet comparison paired apple metal frames with frames from wgpu over vulkan on the nvidia l4 and tesla t4. linear-luminance parity reached 0.99993+.
+
+the [apple m1 run](receipts/DENSERENDER-E2E-RECEIPT.json) used two paths to the same gpu, native metal and wgpu over metal. both produced the same digest across 267,882 integer state words at frames 0, 450 and 900. both reversed all 1,800 steps with zero residual.
 
 ## scene pack layout
 
@@ -94,7 +96,7 @@ scene_dir/
 - **leanonme** (lean 4.35.0 formal specification spine and cavity-confinement gate, `v1.1.0`, doi `10.5281/zenodo.25464635`): `https://git.colony.technology/leanonme`
 - **softspace** (softspace & softerspace, ietf `draft-lmtlssss-softspace-05`, doi `10.5281/zenodo.25464671`): `https://git.colony.technology/softspace`
 - **pulsar** (sovereign nested kinetic pod engine unifying hosted open-weight models and native innerface computation grounded in `aquarius 2.2.2` doi `10.5281/zenodo.25464866`, `v1.0.0`, doi `10.5281/zenodo.25465349`): `https://git.colony.technology/pulsar` · `https://github.com/aquariuslab/pulsar`
-- **pbit** (constant `237,600` b dyadic petabit manifold): `https://git.colony.technology/pbit`
+- [**pbit**](https://git.colony.technology/pbit) shares one 237,600-byte slab across `N` petabit banks.
 - **highwayman** (`draft-lmtlssss-highwayman-00`, `grp1` geometric round-point lateral line, doi `10.5281/zenodo.25464654`): `https://git.colony.technology/highwayman`
 - **liquidlight** (`draft-lmtlssss-liquidlight-01`, display-observer optical transport, doi `10.5281/zenodo.25464699`): `https://git.colony.technology/liquidlight`
 - **softshell** (outer language boundary membrane and `n3a = 0` shield, doi `10.5281/zenodo.25454108`): `https://git.colony.technology/softshell`
